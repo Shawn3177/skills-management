@@ -1,6 +1,6 @@
 [package]
 name = "skills-manage-desktop"
-version = "0.2.0"
+version = "0.3.0"
 description = "Local-first desktop skills manager"
 authors = ["Shawn3177"]
 edition = "2021"
