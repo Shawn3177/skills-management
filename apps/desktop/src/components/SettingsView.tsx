@@ -41,6 +41,8 @@ type Props = {
   appUpdateChecking: boolean;
   /** Checking, or downloading and installing an update. */
   appUpdateBusy: boolean;
+  /** The trash page, where removed skills and old versions can be restored. */
+  onOpenTrash: () => void;
 };
 
 /** A classic token needs no scopes to read public repositories and stars. */
@@ -64,6 +66,7 @@ export function SettingsView({
   onCheckAppUpdate,
   appUpdateChecking,
   appUpdateBusy,
+  onOpenTrash,
 }: Props) {
   const [trash, setTrash] = useState<TrashSummary | null>(null);
   const [pasting, setPasting] = useState(false);
@@ -281,6 +284,11 @@ export function SettingsView({
                 {t("settings.purge", { days: TRASH_PURGE_DAYS })}
               </button>
             )
+          ) : null}
+          {trash && trash.entries > 0 && !confirming ? (
+            <button type="button" className="button small" onClick={onOpenTrash}>
+              {t("trash.open")}
+            </button>
           ) : null}
         </div>
       </section>

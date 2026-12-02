@@ -61,7 +61,7 @@ export type DetectVariantsResult = {
   message: string;
 };
 
-export type RemoveResult = { skillName: string; removedFrom: string[]; message: string };
+export type RemoveResult = { skillName: string; removedFrom: string[]; message: string; trashId: string };
 
 export type GithubImportResult = { skillName: string; libraryPath: string; url: string };
 
@@ -194,6 +194,68 @@ export type TrashSummary = { path: string; entries: number; totalBytes: number; 
 
 export type PurgeResult = { removed: number; failed: number };
 
+export type TrashReason =
+  | "removed"
+  | "program"
+  | "updated"
+  | "restored"
+  | "disabled"
+  | "replaced"
+  | "tool-disabled"
+  | "unknown";
+
+/** Something in the trash that can go back where it came from. */
+export type TrashItem = {
+  id: string;
+  name: string;
+  folder: string;
+  /** library: a shared-library skill; tool: a folder in one tool's skills folder. */
+  kind: "library" | "tool" | "variants";
+  targetId: string | null;
+  reason: TrashReason;
+  /** Unix milliseconds. */
+  trashedAt: number;
+  /** Short GitHub commit, when it came from GitHub. */
+  version: string | null;
+  /** Something is in its place now; restoring replaces it after a confirm. */
+  occupied: boolean;
+  /** Why it can't go back now: a program installs it, or the tool has a folder of the user's there. */
+  blocked: "program" | "occupied" | null;
+  enabledIn: string[];
+};
+
+export type RestoreResult = {
+  name: string;
+  kind: TrashItem["kind"];
+  targetId: string | null;
+  replaced: boolean;
+  /** Tool names it is enabled in again (or whose copies were refreshed). */
+  tools: string[];
+  failedTools: string[];
+};
+
+/** The backend's error when restoring would replace what is in place now. */
+export const NEEDS_CONFIRM = "Something is already in its place. Confirm to replace it.";
+
+/** In the backend's errors when an update preview can't be installed. */
+export const PREVIEW_CLOSED = "That preview has closed.";
+export const PREVIEW_CHANGED = "The skill changed after you looked at the update.";
+
+export type DiffLine = { kind: "same" | "add" | "del" | "gap"; text: string; old: number | null; new: number | null };
+
+export type FileChange = {
+  /** Path inside the skill folder, with / separators. */
+  path: string;
+  change: "added" | "removed" | "modified";
+  lines: DiffLine[];
+  /** Some lines were left out (file too large, or past the line limit). */
+  truncated: boolean;
+  binary: boolean;
+};
+
+/** A downloaded update waiting for the user to look and decide. */
+export type UpdatePreview = { id: string; libraryPath: string; current: string; latest: string; changes: FileChange[] };
+
 export const api = {
   scanSkills: () => invoke<SkillRecord[]>("scan_skills"),
   scanFolder: (folder: string) => invoke<SkillRecord[]>("scan_skill_folder", { folder }),
@@ -246,6 +308,13 @@ export const api = {
   importSkillpack: (packagePath: string) => invoke<ImportPackResult>("import_skillpack", { packagePath }),
   trashSummary: (olderThanDays: number) => invoke<TrashSummary>("get_trash_summary", { olderThanDays }),
   purgeTrash: (olderThanDays: number) => invoke<PurgeResult>("purge_trash", { olderThanDays }),
+  listTrash: () => invoke<TrashItem[]>("list_trash"),
+  restoreTrash: (id: string, replaceCurrent: boolean) =>
+    invoke<RestoreResult>("restore_trash_entry", { id, replaceCurrent }),
+  compareTrash: (id: string) => invoke<FileChange[]>("compare_trash_entry", { id }),
+  previewUpdate: (libraryPath: string) => invoke<UpdatePreview>("preview_skill_update", { libraryPath }),
+  applyUpdatePreview: (id: string) => invoke<{ skillName: string }>("apply_update_preview", { id }),
+  discardUpdatePreview: (id: string) => invoke<void>("discard_update_preview", { id }),
   listProgramUpdates: () => invoke<ProgramUpdate[]>("list_program_updates"),
   setProgramUpdate: (skillName: string, command: string) =>
     invoke<SetProgramUpdateResult>("set_program_update", { skillName, command }),

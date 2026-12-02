@@ -1215,8 +1215,22 @@ describe("App", () => {
     );
   });
 
-  it("opens skill details and removes a skill only after confirming", async () => {
-    mockBackend({ remove_skill_from_library: () => ({ skillName: "agent-tool-safety", removedFrom: ["Claude Code"] }) });
+  it("opens skill details and removes a skill only after confirming, with an undo", async () => {
+    mockBackend({
+      remove_skill_from_library: () => ({
+        skillName: "agent-tool-safety",
+        removedFrom: ["Claude Code"],
+        trashId: "library-agent-tool-safety-1800000000000",
+      }),
+      restore_trash_entry: () => ({
+        name: "agent-tool-safety",
+        kind: "library",
+        targetId: null,
+        replaced: false,
+        tools: ["Claude Code"],
+        failedTools: [],
+      }),
+    });
     await renderApp();
 
     fireEvent.click(screen.getByRole("button", { name: "Edit agent-tool-safety" }));
@@ -1231,6 +1245,48 @@ describe("App", () => {
     await waitFor(() => expect(calls("remove_skill_from_library")).toEqual([{ libraryPath: safety.sourcePath }]));
     await waitFor(() => expect(screen.getByText("Moved agent-tool-safety to trash.")).toBeInTheDocument());
     expect(screen.getByRole("button", { name: "Tool: All" })).toBeInTheDocument();
+
+    const scans = calls("scan_skills").length;
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(screen.queryByRole("button", { name: "Undo" })).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(calls("restore_trash_entry")).toEqual([{ id: "library-agent-tool-safety-1800000000000", replaceCurrent: false }]),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByText("Restored agent-tool-safety to the shared library and enabled it again in Claude Code."),
+      ).toBeInTheDocument(),
+    );
+    await waitFor(() => expect(calls("scan_skills").length).toBeGreaterThan(scans));
+  });
+
+  it("says when an undo would replace a skill of the same name added since", async () => {
+    mockBackend({
+      remove_skill_from_library: () => ({
+        skillName: "agent-tool-safety",
+        removedFrom: [],
+        trashId: "library-agent-tool-safety-1800000000000",
+      }),
+      restore_trash_entry: () => {
+        throw "Something is already in its place. Confirm to replace it.";
+      },
+      list_trash: () => [],
+    });
+    await renderApp();
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit agent-tool-safety" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove from library" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm (move to trash)" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
+
+    expect(
+      await screen.findByText(
+        "The library already has a skill named agent-tool-safety, so nothing was undone. Compare them in the trash before restoring.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Restoring…")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "View and restore" }));
+    expect(screen.getByRole("heading", { level: 1, name: "Trash" })).toBeInTheDocument();
   });
 
   it("saves a new name, description and tool selection from the edit page", async () => {
@@ -1962,6 +2018,263 @@ describe("App", () => {
 
     await waitFor(() => expect(calls("purge_trash")).toEqual([{ olderThanDays: 30 }]));
     await waitFor(() => expect(screen.getByText("Permanently deleted 1 items.")).toBeInTheDocument());
+  });
+
+  const trashItem = {
+    targetId: null,
+    version: null,
+    occupied: false,
+    blocked: null,
+    enabledIn: [],
+    kind: "library",
+  };
+  const trashItems = [
+    {
+      ...trashItem,
+      id: "library-agent-tool-safety-1800000000000",
+      name: "agent-tool-safety",
+      folder: "agent-tool-safety",
+      reason: "removed",
+      trashedAt: 1_800_000_000_000,
+      enabledIn: ["claude-code"],
+    },
+    {
+      ...trashItem,
+      id: "library-code-review-1700000000000",
+      name: "code-review",
+      folder: "code-review",
+      reason: "updated",
+      trashedAt: 1_700_000_000_000,
+      version: "a1b2c3d",
+      occupied: true,
+    },
+    {
+      ...trashItem,
+      id: "library-notes-1600000000000",
+      name: "notes",
+      folder: "notes",
+      reason: "unknown",
+      trashedAt: 1_600_000_000_000,
+      blocked: "program",
+    },
+    {
+      ...trashItem,
+      id: "codex-pr-description-replaced-1500000000000",
+      name: "pr-description",
+      folder: "pr-description",
+      kind: "tool",
+      targetId: "codex",
+      reason: "replaced",
+      trashedAt: 1_500_000_000_000,
+      occupied: true,
+      blocked: "occupied",
+    },
+  ];
+  const restored = (name: string, replaced: boolean, tools: string[]) => ({
+    name,
+    kind: "library",
+    targetId: null,
+    replaced,
+    tools,
+    failedTools: [],
+  });
+
+  it("restores a removed skill from the trash, and replaces the current version only after confirming", async () => {
+    let left = trashItems;
+    mockBackend({
+      get_trash_summary: () => ({ path: "x", entries: 4, totalBytes: 2048, purgeableEntries: 0 }),
+      list_trash: () => left,
+      restore_trash_entry: (args) => {
+        left = left.filter((item) => item.id !== args?.id);
+        return args?.id === trashItems[0].id
+          ? restored("agent-tool-safety", false, ["Claude Code"])
+          : restored("code-review", true, ["Claude Code", "Codex"]);
+      },
+    });
+    await renderApp();
+
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    fireEvent.click(await screen.findByRole("button", { name: "View and restore" }));
+    expect(screen.getByRole("heading", { level: 1, name: "Trash" })).toHaveFocus();
+    await waitFor(() => expect(screen.getByRole("heading", { name: "In the trash: 4" })).toBeInTheDocument());
+
+    const row = (name: string) => screen.getByText(name, { selector: "strong" }).closest("li") as HTMLElement;
+    expect(within(row("agent-tool-safety")).getByText(/^Shared library · Removed · /)).toBeInTheDocument();
+    expect(within(row("code-review")).getByText(/· a1b2c3d$/)).toBeInTheDocument();
+    expect(within(row("notes")).getByText(/Reason not recorded/)).toBeInTheDocument();
+    expect(within(row("notes")).getByText("Its program updates it now; remove the update command in the skill's details to restore it")).toBeInTheDocument();
+    expect(within(row("notes")).queryByRole("button")).not.toBeInTheDocument();
+    expect(within(row("pr-description")).getByText("Codex already has a folder of your own with this name; move or rename it to restore")).toBeInTheDocument();
+    expect(within(row("pr-description")).queryByRole("button")).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByRole("searchbox", { name: "Filter by name" }), { target: { value: "review" } });
+    expect(screen.queryByText("agent-tool-safety", { selector: "strong" })).not.toBeInTheDocument();
+    fireEvent.change(screen.getByRole("searchbox", { name: "Filter by name" }), { target: { value: "" } });
+
+    fireEvent.click(screen.getByRole("button", { name: "Restore agent-tool-safety" }));
+    await waitFor(() => expect(calls("restore_trash_entry")).toEqual([{ id: trashItems[0].id, replaceCurrent: false }]));
+    await waitFor(() =>
+      expect(
+        screen.getByText("Restored agent-tool-safety to the shared library and enabled it again in Claude Code."),
+      ).toBeInTheDocument(),
+    );
+    await waitFor(() => expect(screen.getByRole("heading", { name: "In the trash: 3" })).toBeInTheDocument());
+
+    // Something is in its place: nothing happens until the user confirms.
+    fireEvent.click(screen.getByRole("button", { name: "Restore code-review" }));
+    expect(calls("restore_trash_entry")).toHaveLength(1);
+    expect(
+      screen.getByText("The library already has code-review. Restoring switches it and the enabled tools to this version; the current version moves to the trash."),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm restore" }));
+    await waitFor(() => expect(calls("restore_trash_entry")[1]).toEqual({ id: trashItems[1].id, replaceCurrent: true }));
+    await waitFor(() =>
+      expect(
+        screen.getByText(
+          "Restored this version of code-review and switched Claude Code, Codex to it. The previous version moved to the trash.",
+        ),
+      ).toBeInTheDocument(),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(screen.getByRole("heading", { level: 1, name: "Settings" })).toBeInTheDocument();
+  });
+
+  it("compares an old version in the trash with the current one before switching back", async () => {
+    mockBackend({
+      get_trash_summary: () => ({ path: "x", entries: 1, totalBytes: 2048, purgeableEntries: 0 }),
+      list_trash: () => [trashItems[1]],
+      compare_trash_entry: () => [
+        {
+          path: "SKILL.md",
+          change: "modified",
+          lines: [
+            { kind: "gap", text: "", old: null, new: null },
+            { kind: "same", text: "Review the diff.", old: 3, new: 3 },
+            { kind: "del", text: "Check tests.", old: 4, new: null },
+            { kind: "add", text: "Check tests and types.", old: null, new: 4 },
+          ],
+          truncated: false,
+          binary: false,
+        },
+        { path: "logo.png", change: "added", lines: [], truncated: false, binary: true },
+      ],
+      restore_trash_entry: () => restored("code-review", true, []),
+    });
+    await renderApp();
+
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    fireEvent.click(await screen.findByRole("button", { name: "View and restore" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Compare: code-review" }));
+
+    expect(screen.getByRole("heading", { level: 1, name: "Compare with current · code-review" })).toHaveFocus();
+    await waitFor(() => expect(calls("compare_trash_entry")).toEqual([{ id: trashItems[1].id }]));
+    expect(await screen.findByRole("heading", { name: "Changed files: 2" })).toBeInTheDocument();
+    expect(screen.getByText(/^Trash version: a1b2c3d · /)).toBeInTheDocument();
+    const lines = screen.getByRole("table", { name: "Line changes in SKILL.md" });
+    expect(within(lines).getByRole("row", { name: /4 − Check tests\./ })).toHaveClass("del");
+    expect(within(lines).getByRole("row", { name: /4 \+ Check tests and types\./ })).toHaveClass("add");
+    expect(within(lines).getByText("Unchanged lines left out")).toBeInTheDocument();
+    expect(screen.getByText("Not a text file, so its content isn't shown.")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Restore this version" }));
+    expect(calls("restore_trash_entry")).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Confirm restore" }));
+    await waitFor(() => expect(calls("restore_trash_entry")).toEqual([{ id: trashItems[1].id, replaceCurrent: true }]));
+    await waitFor(() => expect(screen.getByRole("heading", { level: 1, name: "Trash" })).toBeInTheDocument());
+    expect(
+      screen.getByText("Restored this version of code-review. The previous version moved to the trash."),
+    ).toBeInTheDocument();
+  });
+
+  it("downloads an update to look at first, installs exactly that download, or drops it", async () => {
+    let previews = 0;
+    mockBackend({
+      check_skill_updates: () => [reviewUpdate],
+      preview_skill_update: () => ({
+        id: `.update-preview-${++previews}`,
+        libraryPath: review.sourcePath,
+        current: "a1b2c3d",
+        latest: "e4f5a6b",
+        changes: [
+          {
+            path: "SKILL.md",
+            change: "modified",
+            lines: [
+              { kind: "del", text: "old rule", old: 1, new: null },
+              { kind: "add", text: "new rule", old: null, new: 1 },
+            ],
+            truncated: false,
+            binary: false,
+          },
+        ],
+      }),
+      apply_update_preview: () => ({ skillName: "code-review" }),
+      discard_update_preview: () => null,
+    });
+    await renderApp();
+
+    fireEvent.click(screen.getByRole("button", { name: "Packages and sync" }));
+    fireEvent.click(screen.getByRole("button", { name: "Check for updates" }));
+    fireEvent.click(await screen.findByRole("button", { name: "See changes: code-review" }));
+
+    expect(screen.getByRole("heading", { level: 1, name: "Update for code-review" })).toHaveFocus();
+    expect(screen.getByText("Downloading the latest version from GitHub…")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Update to this version" })).toBeDisabled();
+    expect(await screen.findByText("Current a1b2c3d → latest e4f5a6b")).toBeInTheDocument();
+    expect(calls("preview_skill_update")).toEqual([{ libraryPath: review.sourcePath }]);
+    expect(screen.getByText("new rule")).toBeInTheDocument();
+
+    // Cancel drops the download.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("heading", { level: 1, name: "Packages and sync" })).toBeInTheDocument();
+    await waitFor(() => expect(calls("discard_update_preview")).toEqual([{ id: ".update-preview-1" }]));
+
+    fireEvent.click(screen.getByRole("button", { name: "See changes: code-review" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Update to this version" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Update to this version" }));
+    await waitFor(() => expect(calls("apply_update_preview")).toEqual([{ id: ".update-preview-2" }]));
+    await waitFor(() => expect(screen.getByText("Updated code-review.")).toBeInTheDocument());
+    expect(screen.getByRole("heading", { level: 1, name: "Packages and sync" })).toBeInTheDocument();
+    expect(screen.getByText("Up to date")).toBeInTheDocument();
+    expect(calls("discard_update_preview")).toHaveLength(1);
+    expect(calls("update_skill_from_github")).toHaveLength(0);
+  });
+
+  it("explains a skill that changed after its update was shown, and downloads again", async () => {
+    let previews = 0;
+    mockBackend({
+      check_skill_updates: () => [reviewUpdate],
+      preview_skill_update: () => ({
+        id: `.update-preview-${++previews}`,
+        libraryPath: review.sourcePath,
+        current: "a1b2c3d",
+        latest: "e4f5a6b",
+        changes: [],
+      }),
+      apply_update_preview: () => {
+        throw "The skill changed after you looked at the update. Look at the changes again.";
+      },
+      discard_update_preview: () => null,
+    });
+    await renderApp();
+
+    fireEvent.click(screen.getByRole("button", { name: "Packages and sync" }));
+    fireEvent.click(screen.getByRole("button", { name: "Check for updates" }));
+    fireEvent.click(await screen.findByRole("button", { name: "See changes: code-review" }));
+    expect(await screen.findByRole("heading", { name: "The files are the same in both versions." })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Update to this version" }));
+    expect(
+      await screen.findByText(
+        "The skill changed on this computer after the download, so nothing was installed to avoid overwriting it. Download again to see the changes.",
+      ),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Download again" }));
+    await waitFor(() => expect(calls("preview_skill_update")).toHaveLength(2));
+    expect(await screen.findByText("Current a1b2c3d → latest e4f5a6b")).toBeInTheDocument();
+    // The used download is never dropped again.
+    expect(calls("discard_update_preview")).toHaveLength(0);
   });
 
   it("switches the interface language from settings", async () => {

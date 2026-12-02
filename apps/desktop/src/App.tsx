@@ -13,6 +13,8 @@ import { SetEditView } from "./components/SetEditView";
 import { SettingsView } from "./components/SettingsView";
 import { programKey, SyncView, type BulkProgress } from "./components/SyncView";
 import { ToolSwitcher } from "./components/ToolSwitcher";
+import { toolLabel, TrashCompareView, TrashView, type RestoreOutcome } from "./components/TrashView";
+import { UpdatePreviewView } from "./components/UpdatePreviewView";
 import { NoticeBar, PageHeader, type Notice } from "./components/ui";
 import { WindowControls } from "./components/WindowControls";
 import { demoSkills } from "./data/demoSkills";
@@ -22,14 +24,17 @@ import {
   api,
   errorText,
   isBridgeUnavailable,
+  NEEDS_CONFIRM,
   programGeneratedSkill,
   type AppStatus,
   type GithubAccount,
   type GithubCatalog,
   type ProgramUpdate,
+  type RestoreResult,
   type SetProgramUpdateResult,
   type SkillSet,
   type SkillUpdateStatus,
+  type TrashItem,
 } from "./lib/api";
 import {
   filterSkills,
@@ -53,7 +58,12 @@ type View =
   | { name: "github" }
   | { name: "settings" }
   /** Create (`id` null) or edit a skill set. */
-  | { name: "set"; id: string | null };
+  | { name: "set"; id: string | null }
+  | { name: "trash" }
+  /** An old library version in the trash next to the current one. */
+  | { name: "trashCompare"; item: TrashItem }
+  /** A skill's latest version, downloaded to look at before installing. */
+  | { name: "preview"; status: SkillUpdateStatus };
 
 function App() {
   const { locale, setLocale, t } = useLocale();
@@ -847,9 +857,29 @@ function App() {
   async function removeFromLibrary(skill: SkillRecord) {
     setBusyKey(`remove:${skill.sourcePath}`);
     try {
-      await api.removeFromLibrary(skill.sourcePath);
+      const removed = await api.removeFromLibrary(skill.sourcePath);
       go({ name: "main" });
-      setNotice({ kind: "success", text: t("notice.removed", { skill: skill.name }) });
+      setNotice({
+        kind: "success",
+        text: t("notice.removed", { skill: skill.name }),
+        actions: [
+          {
+            label: t("trash.undo"),
+            run: () => {
+              setNotice({ kind: "success", text: t("trash.restoring") });
+              void restoreFromTrash(removed.trashId, false).then((outcome) => {
+                if (outcome === "confirm") {
+                  setNotice({
+                    kind: "warning",
+                    text: t("trash.undoOccupied", { skill: skill.name }),
+                    actions: [{ label: t("trash.open"), run: () => go({ name: "trash" }) }],
+                  });
+                }
+              });
+            },
+          },
+        ],
+      });
     } catch (error) {
       console.error("remove_skill_from_library failed", error);
       setNotice({ kind: "error", text: describeError(error) });
@@ -857,6 +887,43 @@ function App() {
       setBusyKey(null);
     }
     await loadSkills();
+  }
+
+  function restoreMessage(result: RestoreResult) {
+    const tools = result.tools.join(t("trash.listSeparator"));
+    const outcome =
+      result.kind === "tool"
+        ? t(result.replaced ? "trash.restoredToolReplaced" : "trash.restoredTool", {
+            skill: result.name,
+            tool: toolLabel(result.targetId),
+          })
+        : result.replaced
+          ? t(tools ? "trash.restoredReplacedTools" : "trash.restoredReplaced", { skill: result.name, tools })
+          : t(tools ? "trash.restoredEnabled" : "trash.restored", { skill: result.name, tools });
+    const failed = result.failedTools.join(t("trash.listSeparator"));
+    // Replacing refreshes copies in tools that stay enabled; otherwise the tools are enabled again.
+    return !failed
+      ? outcome
+      : t(result.replaced ? "trash.toolsRefreshFailed" : "trash.toolsFailed", { outcome, tools: failed });
+  }
+
+  /** Puts a trash entry back; "confirm" when something sits in its place now. */
+  async function restoreFromTrash(id: string, replaceCurrent: boolean): Promise<RestoreOutcome> {
+    let outcome: RestoreOutcome;
+    try {
+      const result = await api.restoreTrash(id, replaceCurrent);
+      setNotice({ kind: result.failedTools.length > 0 ? "warning" : "success", text: restoreMessage(result) });
+      outcome = "done";
+    } catch (error) {
+      if (errorText(error) === NEEDS_CONFIRM) {
+        return "confirm";
+      }
+      console.error("restore_trash_entry failed", error);
+      setNotice({ kind: "error", text: describeError(error) });
+      outcome = "failed";
+    }
+    await loadSkills();
+    return outcome;
   }
 
   async function exportSkills(list: SkillRecord[], defaultName: string) {
@@ -923,6 +990,19 @@ function App() {
     } finally {
       setUpdatingPath(null);
     }
+    await loadSkills();
+  }
+
+  async function previewApplied(status: SkillUpdateStatus) {
+    setUpdates((current) =>
+      (current ?? []).map((item) =>
+        item.libraryPath === status.libraryPath
+          ? { ...item, hasUpdate: false, state: "up-to-date", current: item.latest || item.current }
+          : item,
+      ),
+    );
+    setView({ name: "sync" });
+    setNotice({ kind: "success", text: t("updates.updated", { skill: status.skillName }) });
     await loadSkills();
   }
 
@@ -1041,9 +1121,26 @@ function App() {
   const showing = view.name === "detail" ? records.find((skill) => skill.sourcePath === view.path) : undefined;
   const editingSet = view.name === "set" && view.id !== null ? sets.find((set) => set.id === view.id) : undefined;
   const backToMain = () => go({ name: "main" });
+  // A sub-page goes back to the page it was opened from.
+  const goBack = () =>
+    go(
+      view.name === "trash"
+        ? { name: "settings" }
+        : view.name === "trashCompare"
+          ? { name: "trash" }
+          : view.name === "preview"
+            ? { name: "sync" }
+            : { name: "main" },
+    );
   const pageTitle =
     view.name === "edit"
       ? t("edit.title", { skill: editing?.name ?? "" })
+      : view.name === "trash"
+        ? t("trash.title")
+      : view.name === "trashCompare"
+        ? t("trash.compareTitle", { skill: view.item.name })
+      : view.name === "preview"
+        ? t("preview.title", { skill: view.status.skillName })
       : view.name === "set"
         ? t(view.id === null ? "sets.titleNew" : "sets.titleEdit")
       : view.name === "detail"
@@ -1099,7 +1196,7 @@ function App() {
           </button>
         </header>
       ) : (
-        <PageHeader title={pageTitle} backLabel={t("nav.back")} onBack={backToMain} />
+        <PageHeader title={pageTitle} backLabel={t("nav.back")} onBack={goBack} />
       )}
 
       <WindowControls t={t} />
@@ -1253,13 +1350,54 @@ function App() {
             onCheck={() => void checkUpdates()}
             onUpdateAll={() => void updateAll()}
             onUpdate={(status) => void updateSkill(status)}
+            onPreview={(status) => go({ name: "preview", status })}
             onRunProgram={(program) => void runProgram(program)}
             onExportAll={() => void exportSkills(library, "skills-library.skillpack")}
           />
         ) : null}
 
+        {view.name === "preview" ? (
+          <UpdatePreviewView
+            key={view.status.libraryPath}
+            t={t}
+            status={view.status}
+            describeError={describeError}
+            onApplied={() => void previewApplied(view.status)}
+            onCancel={goBack}
+          />
+        ) : null}
+
+        {view.name === "trash" ? (
+          <TrashView
+            t={t}
+            locale={locale}
+            describeError={describeError}
+            onRestore={(item, replaceCurrent) => restoreFromTrash(item.id, replaceCurrent)}
+            onCompare={(item) => go({ name: "trashCompare", item })}
+          />
+        ) : null}
+
+        {view.name === "trashCompare" ? (
+          <TrashCompareView
+            key={view.item.id}
+            t={t}
+            locale={locale}
+            item={view.item}
+            describeError={describeError}
+            onRestore={async (item) => {
+              const outcome = await restoreFromTrash(item.id, true);
+              if (outcome === "done") {
+                // Straight back, keeping the notice that says what happened.
+                setView({ name: "trash" });
+              }
+              return outcome;
+            }}
+          />
+        ) : null}
+
         {view.name === "settings" ? (
           <SettingsView
+            onOpenTrash={() => go({ name: "trash" })}
             t={t}
             locale={locale}
             onLocaleChange={setLocale}

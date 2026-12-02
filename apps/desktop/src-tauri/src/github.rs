@@ -899,6 +899,10 @@ fn prepare_update(library_path: &Path, data_root: &Path, staging_parent: &Path) 
 
 /// Scratch folders of update previews (`<data root>/.update-preview-<ms>`).
 const PREVIEW_PREFIX: &str = ".update-preview";
+/// The start of the errors when a preview can't be installed; the UI matches
+/// them (`PREVIEW_CLOSED` / `PREVIEW_CHANGED` in src/lib/api.ts) to explain.
+pub(crate) const PREVIEW_CLOSED: &str = "That preview has closed.";
+pub(crate) const PREVIEW_CHANGED: &str = "The skill changed after you looked at the update.";
 
 /// The latest version of a skill, downloaded and compared with the library
 /// copy, waiting for the user to install it.
@@ -972,12 +976,12 @@ fn apply_preview_with(
     data_root: &Path,
     target_profiles: &[(String, String, PathBuf)],
 ) -> Result<UpdateResult, String> {
-    let preview = take_preview(id).ok_or_else(|| "That preview has closed. Look at the changes again.".to_string())?;
+    let preview = take_preview(id).ok_or_else(|| format!("{PREVIEW_CLOSED} Look at the changes again."))?;
     let unchanged = crate::diff::fingerprint(&preview.library_path).is_ok_and(|now| now == preview.fingerprint);
     let outcome = if unchanged {
         preview.update.install(&preview.library_path, data_root, target_profiles)
     } else {
-        Err("The skill changed after you looked at the update. Look at the changes again.".to_string())
+        Err(format!("{PREVIEW_CHANGED} Look at the changes again."))
     };
     let _ = fs::remove_dir_all(&preview.staging_parent);
     outcome

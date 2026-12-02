@@ -657,7 +657,9 @@ fn restore_tool_folder(
     })
 }
 
-/// How the current library skill differs from an old version in the trash.
+/// What restoring an old version would change in the current library skill:
+/// `−` lines are the current version's, `+` lines the trash copy's (the same
+/// direction as an update preview).
 pub fn compare_trash_entry(id: String) -> Result<Vec<crate::diff::FileChange>, String> {
     compare_with_root(&default_data_root()?, &id)
 }
@@ -668,7 +670,7 @@ fn compare_with_root(data_root: &Path, id: &str) -> Result<Vec<crate::diff::File
     if entry.record.kind != TrashKind::Library || !current.is_dir() {
         return Err("There is no current version to compare with.".to_string());
     }
-    crate::diff::compare_dirs(&entry.content, &current)
+    crate::diff::compare_dirs(&current, &entry.content)
 }
 
 #[cfg(test)]
@@ -677,6 +679,15 @@ mod tests {
     use crate::fs_ops::test_temp_dir;
 
     const NOW: u128 = 1_800_000_000_000;
+
+    /// The UI tells these errors apart by their text (src/lib/api.ts).
+    #[test]
+    fn the_errors_the_interface_reacts_to_match_its_copies() {
+        let api = include_str!("../../src/lib/api.ts");
+        for text in [NEEDS_CONFIRM, crate::github::PREVIEW_CLOSED, crate::github::PREVIEW_CHANGED] {
+            assert!(api.contains(&format!("\"{text}\"")), "src/lib/api.ts must have {text:?} as a constant");
+        }
+    }
 
     #[test]
     fn parses_timestamp_from_old_and_new_names() {
@@ -791,7 +802,8 @@ mod tests {
         assert!(items[0].occupied);
         let changes = compare_with_root(&data_root, &old.id).unwrap();
         assert_eq!(changes.len(), 1);
-        assert!(changes[0].lines.iter().any(|line| line.kind == "add" && line.text == "new"));
+        assert!(changes[0].lines.iter().any(|line| line.kind == "del" && line.text == "new"), "current is −");
+        assert!(changes[0].lines.iter().any(|line| line.kind == "add" && line.text == "old"), "restoring brings +");
 
         assert_eq!(restore_with_roots(&data_root, &roots, &old.id, false).unwrap_err(), NEEDS_CONFIRM);
         assert!(fs::read_to_string(skill.join("SKILL.md")).unwrap().contains("new"));
