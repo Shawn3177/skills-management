@@ -137,6 +137,10 @@ a:hover {
   color: var(--danger);
 }
 
+.warning-text {
+  color: var(--warning);
+}
+
 .spacer {
   flex: 1;
 }
@@ -1079,6 +1083,174 @@ a:hover {
   flex: 1 1 220px;
   flex-direction: column;
   min-width: 0;
+}
+
+/* Trash: the restore confirm takes the row's full width. */
+.trash-confirm {
+  flex: 1 1 100%;
+  justify-content: flex-end;
+}
+
+/* ---------- Changes between two versions ---------- */
+
+.diff-files {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.diff-file {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.diff-file > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 6px 12px;
+  background: #fafbfc;
+  cursor: pointer;
+  list-style: none;
+}
+
+.diff-file > summary::-webkit-details-marker {
+  display: none;
+}
+
+.diff-file[open] > summary {
+  border-bottom: 1px solid var(--line);
+}
+
+.diff-chevron {
+  flex: none;
+  color: var(--muted);
+  transition: transform 0.15s ease;
+}
+
+.diff-file[open] .diff-chevron {
+  transform: rotate(90deg);
+}
+
+.diff-badge {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.diff-badge.added {
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.diff-badge.removed {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.diff-badge.modified {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.diff-path {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
+.diff-counts {
+  flex: none;
+}
+
+.diff-count-add {
+  color: var(--success);
+}
+
+.diff-count-del {
+  color: var(--danger);
+}
+
+.diff-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.diff-table td {
+  padding: 0 8px;
+  vertical-align: top;
+}
+
+.diff-table col.ln {
+  width: 48px;
+}
+
+.diff-table col.sign {
+  width: 20px;
+}
+
+.diff-table .ln {
+  color: var(--muted);
+  text-align: right;
+  user-select: none;
+}
+
+.diff-table .sign {
+  padding: 0;
+  text-align: center;
+  user-select: none;
+}
+
+.diff-table .code {
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.diff-table tr.add {
+  background: #ecfdf3;
+}
+
+.diff-table tr.add .sign {
+  color: var(--success);
+  font-weight: 700;
+}
+
+.diff-table tr.del {
+  background: #fef2f2;
+}
+
+.diff-table tr.del .sign {
+  color: var(--danger);
+  font-weight: 700;
+}
+
+.diff-table tr.gap td {
+  padding: 3px 12px;
+  background: var(--soft);
+  color: var(--muted);
+}
+
+.diff-note {
+  padding: 8px 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .diff-chevron {
+    transition: none;
+  }
 }
 
 .row-between {

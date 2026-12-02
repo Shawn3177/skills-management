@@ -82,7 +82,8 @@ On Windows, `build.rs` embeds `src-tauri/windows-app-manifest.xml` (Common Contr
 - Add > Marketplace reads leaderboards, search results, previews and security scans from `https://www.skills.sh` without signing in. Adding a skill from it still downloads from GitHub, so it counts toward the GitHub limit above.
 - `SKILLS_MANAGE_DATA_ROOT` overrides the data root (default `%USERPROFILE%\.skills-manage`).
 - Skill sets are kept in `<data root>\skill-sets.json` (each set's name and the library folder names of its skills). They are not part of `.skillpack` exports. If the file can't be read (for example after a hand edit), the app says so and leaves it untouched.
-- Disabled target copies and replaced library versions move to `<data root>\trash`. Settings shows the trash size and can permanently clear items older than 30 days after an explicit confirmation.
+- Disabled target copies, removed skills and replaced library versions move to `<data root>\trash`. Each entry is a folder holding the moved folder and a `.skills-manage-trash.json` record of where it came from; entries from older versions are read from their folder name. Settings shows the trash size, opens the trash to restore removed skills, older versions and replaced folders of the user's own, and can permanently clear items older than 30 days after an explicit confirmation.
+- "See changes" on Packages and sync downloads a skill's latest version to `<data root>\.update-preview-<time>` and shows what changed; installing uses exactly that download, and a leftover download is removed the next time a preview starts.
 
 ## Local Reference Files
 

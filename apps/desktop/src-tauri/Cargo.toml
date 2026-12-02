@@ -1,6 +1,6 @@
 [package]
 name = "skills-manage-desktop"
-version = "0.4.0"
+version = "0.5.0"
 description = "Local-first desktop skills manager"
 authors = ["Shawn3177"]
 edition = "2021"
@@ -37,4 +37,5 @@ native-tls = "0.2"
 # The GitHub token the user connects is kept in the OS credential store
 # (Windows Credential Manager, macOS Keychain, Linux keyutils), never in a file.
 keyring = { version = "3", features = ["windows-native", "apple-native", "linux-native"] }
+similar = { version = "3.2.1", default-features = false, features = ["text"] }
 

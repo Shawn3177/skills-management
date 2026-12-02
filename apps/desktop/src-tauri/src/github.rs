@@ -21,7 +21,7 @@ use crate::library::import_skill_to_library_with_root;
 use crate::series;
 use crate::snapshot::{self, RepoSnapshot, TreeFile, TreeSnapshot, ZipSnapshot};
 use crate::targets;
-use crate::trash::unique_trash_path;
+use crate::trash::{move_to_trash, TrashReason, TrashRecord};
 use crate::variants;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -325,7 +325,7 @@ fn install_variants(
         return BTreeMap::new();
     };
     let folder = dir_skill_name(library_path);
-    let placed = variants::stage(snapshot, &found, data_root)
+    let placed = variants::stage(snapshot, &found, &variants::staging_parent(data_root))
         .and_then(|staged| variants::put_in_place(data_root, &folder, staged.as_deref()));
     if placed.is_err() {
         return BTreeMap::new();
@@ -333,15 +333,15 @@ fn install_variants(
     found.into_iter().collect()
 }
 
-/// The tools' versions in a freshly fetched repository, staged for an update.
-/// `None` (keep the current ones) when they could not be read.
+/// The tools' versions in a freshly fetched repository, staged for an update
+/// inside `staging_parent`. `None` (keep the current ones) when they could not be read.
 fn stage_variant_update(
     snapshot: &mut dyn RepoSnapshot,
     subdir: &str,
-    data_root: &Path,
+    staging_parent: &Path,
 ) -> Option<variants::VariantUpdate> {
     let found = variants::detect(snapshot, subdir).ok()?;
-    let staged = variants::stage(snapshot, &found, data_root).ok()?;
+    let staged = variants::stage(snapshot, &found, staging_parent).ok()?;
     Some(variants::VariantUpdate { found: found.into_iter().collect(), staged })
 }
 
@@ -458,7 +458,7 @@ fn apply_detected_variants(
     let mut affected: Vec<String> = variants::list(library_path).into_iter().map(|info| info.target_id).collect();
     affected.extend(found.iter().map(|(tool, _)| tool.clone()));
 
-    let staged = variants::stage(snapshot, &found, data_root)?;
+    let staged = variants::stage(snapshot, &found, &variants::staging_parent(data_root))?;
     if let Err(error) = variants::put_in_place(data_root, &skill_name, staged.as_deref()) {
         if let Some(staged) = &staged {
             let _ = fs::remove_dir_all(staged);
@@ -823,6 +823,15 @@ fn update_skill_from_github_inner(
     data_root: &Path,
     target_profiles: &[(String, String, PathBuf)],
 ) -> Result<UpdateResult, String> {
+    check_in_library(library_path, data_root)?;
+    let staging_parent = unique_staging(data_root)?;
+    let outcome = prepare_update(library_path, data_root, &staging_parent)
+        .and_then(|prepared| prepared.install(library_path, data_root, target_profiles));
+    let _ = fs::remove_dir_all(&staging_parent);
+    outcome
+}
+
+fn check_in_library(library_path: &Path, data_root: &Path) -> Result<(), String> {
     let library_root = data_root.join("library");
     let library_canonical = library_root
         .canonicalize()
@@ -833,10 +842,42 @@ fn update_skill_from_github_inner(
     if !path_canonical.starts_with(&library_canonical) {
         return Err("Only shared-library skills can be updated.".to_string());
     }
+    Ok(())
+}
 
+/// A skill's latest version, downloaded into a staging folder but not installed.
+struct PreparedUpdate {
+    staging_skill: PathBuf,
+    source: GithubSource,
+    new_commit: String,
+    variant_update: Option<variants::VariantUpdate>,
+}
+
+impl PreparedUpdate {
+    fn install(
+        self,
+        library_path: &Path,
+        data_root: &Path,
+        target_profiles: &[(String, String, PathBuf)],
+    ) -> Result<UpdateResult, String> {
+        apply_skill_update(
+            library_path,
+            &self.staging_skill,
+            &self.source,
+            &self.new_commit,
+            data_root,
+            target_profiles,
+            self.variant_update,
+        )
+    }
+}
+
+/// Download the latest version of a library skill into `staging_parent`
+/// (which the caller removes afterwards).
+fn prepare_update(library_path: &Path, data_root: &Path, staging_parent: &Path) -> Result<PreparedUpdate, String> {
     let Some(source) = read_source_file(library_path) else {
         // Not added from GitHub, but its SKILL.md may name the repository.
-        return update_from_detected_source(library_path, data_root, target_profiles);
+        return prepare_detected_source(library_path, data_root, staging_parent);
     };
 
     let agent = build_agent()?;
@@ -847,37 +888,129 @@ fn update_skill_from_github_inner(
         .map_err(|error| error.message())?;
     let mut snapshot = open_snapshot(&agent, &source.owner, &source.repo, &new_commit, &zip_bytes, &source.subdir)?;
 
-    let skill_name = dir_skill_name(library_path);
-    let staging_parent = unique_staging(data_root)?;
-    let staging_skill = staging_parent.join(&skill_name);
-
-    let prepared = (|| {
-        snapshot::extract_subdir(snapshot.as_mut(), &source.subdir, &staging_skill)?;
-        if !staging_skill.join("SKILL.md").is_file() {
-            return Err(format!(
-                "No SKILL.md was found at '{}' in the repository.",
-                source.subdir
-            ));
-        }
-        Ok(())
-    })();
-    if let Err(error) = prepared {
-        let _ = fs::remove_dir_all(&staging_parent);
-        return Err(error);
+    let staging_skill = staging_parent.join(dir_skill_name(library_path));
+    snapshot::extract_subdir(snapshot.as_mut(), &source.subdir, &staging_skill)?;
+    if !staging_skill.join("SKILL.md").is_file() {
+        return Err(format!("No SKILL.md was found at '{}' in the repository.", source.subdir));
     }
+    let variant_update = stage_variant_update(snapshot.as_mut(), &source.subdir, staging_parent);
+    Ok(PreparedUpdate { staging_skill, source, new_commit, variant_update })
+}
 
-    let variant_update = stage_variant_update(snapshot.as_mut(), &source.subdir, data_root);
-    let outcome = apply_skill_update(
-        library_path,
-        &staging_skill,
-        &source,
-        &new_commit,
-        data_root,
-        target_profiles,
-        variant_update,
-    );
-    let _ = fs::remove_dir_all(&staging_parent);
+/// Scratch folders of update previews (`<data root>/.update-preview-<ms>`).
+const PREVIEW_PREFIX: &str = ".update-preview";
+/// The start of the errors when a preview can't be installed; the UI matches
+/// them (`PREVIEW_CLOSED` / `PREVIEW_CHANGED` in src/lib/api.ts) to explain.
+pub(crate) const PREVIEW_CLOSED: &str = "That preview has closed.";
+pub(crate) const PREVIEW_CHANGED: &str = "The skill changed after you looked at the update.";
+
+/// The latest version of a skill, downloaded and compared with the library
+/// copy, waiting for the user to install it.
+struct Preview {
+    id: String,
+    library_path: PathBuf,
+    staging_parent: PathBuf,
+    /// The library copy as it was compared.
+    fingerprint: String,
+    update: PreparedUpdate,
+}
+
+/// One preview at a time: opening another, or installing or closing this
+/// one, discards it.
+static PREVIEW: std::sync::Mutex<Option<Preview>> = std::sync::Mutex::new(None);
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatePreview {
+    pub id: String,
+    pub library_path: String,
+    pub current: String,
+    pub latest: String,
+    pub changes: Vec<crate::diff::FileChange>,
+}
+
+/// Download a skill's latest version and show how it differs from the
+/// library copy. Installing it later uses exactly this download.
+pub fn preview_skill_update(library_path: String) -> Result<UpdatePreview, String> {
+    let data_root = default_data_root()?;
+    let library_path = Path::new(&library_path);
+    discard_previews(&data_root);
+    check_in_library(library_path, &data_root)?;
+    let staging_parent = unique_timestamped_path(&data_root, PREVIEW_PREFIX);
+    let prepared = prepare_update(library_path, &data_root, &staging_parent)
+        .and_then(|update| start_preview(library_path, &staging_parent, update));
+    if prepared.is_err() {
+        let _ = fs::remove_dir_all(&staging_parent);
+    }
+    prepared
+}
+
+fn start_preview(library_path: &Path, staging_parent: &Path, update: PreparedUpdate) -> Result<UpdatePreview, String> {
+    let fingerprint = crate::diff::fingerprint(library_path)?;
+    let changes = crate::diff::compare_dirs(library_path, &update.staging_skill)?;
+    let current = read_source_file(library_path).map(|source| short_sha(&source.synced_commit)).unwrap_or_default();
+    let preview = UpdatePreview {
+        id: staging_parent.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default(),
+        library_path: library_path.display().to_string(),
+        current,
+        latest: short_sha(&update.new_commit),
+        changes,
+    };
+    let held = Preview {
+        id: preview.id.clone(),
+        library_path: library_path.to_path_buf(),
+        staging_parent: staging_parent.to_path_buf(),
+        fingerprint,
+        update,
+    };
+    *PREVIEW.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(held);
+    Ok(preview)
+}
+
+/// Install the version a preview showed.
+pub fn apply_update_preview(id: String) -> Result<UpdateResult, String> {
+    apply_preview_with(&id, &default_data_root()?, &real_toggleable_targets()?)
+}
+
+fn apply_preview_with(
+    id: &str,
+    data_root: &Path,
+    target_profiles: &[(String, String, PathBuf)],
+) -> Result<UpdateResult, String> {
+    let preview = take_preview(id).ok_or_else(|| format!("{PREVIEW_CLOSED} Look at the changes again."))?;
+    let unchanged = crate::diff::fingerprint(&preview.library_path).is_ok_and(|now| now == preview.fingerprint);
+    let outcome = if unchanged {
+        preview.update.install(&preview.library_path, data_root, target_profiles)
+    } else {
+        Err(format!("{PREVIEW_CHANGED} Look at the changes again."))
+    };
+    let _ = fs::remove_dir_all(&preview.staging_parent);
     outcome
+}
+
+/// Close a preview without installing it.
+pub fn discard_update_preview(id: String) -> Result<(), String> {
+    if let Some(preview) = take_preview(&id) {
+        let _ = fs::remove_dir_all(&preview.staging_parent);
+    }
+    Ok(())
+}
+
+fn take_preview(id: &str) -> Option<Preview> {
+    let mut held = PREVIEW.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if held.as_ref().is_some_and(|preview| preview.id == id) { held.take() } else { None }
+}
+
+/// Discard the open preview and any preview folder a closed app left behind.
+fn discard_previews(data_root: &Path) {
+    PREVIEW.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+    let Ok(entries) = fs::read_dir(data_root) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with(&format!("{PREVIEW_PREFIX}-")) && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 /// Replace the library skill in place with already-validated new content, then
@@ -922,21 +1055,21 @@ fn apply_skill_update(
     }
 
     // Soft-delete the current copy, then move the new content into place.
-    let trash_path = match unique_trash_path(data_root, &format!("library-{skill_name}")) {
-        Ok(path) => path,
+    let trashed = match move_to_trash(data_root, library_path, &TrashRecord::library(&skill_name, TrashReason::Updated)) {
+        Ok(trashed) => trashed,
         Err(error) => {
             discard_staged(&variant_update);
             return Err(error);
         }
     };
-    if let Err(error) = fs::rename(library_path, &trash_path) {
-        discard_staged(&variant_update);
-        return Err(format!("Could not move the current skill to trash: {error}"));
-    }
     if let Err(error) = fs::rename(new_skill_dir, library_path) {
-        let _ = fs::rename(&trash_path, library_path);
         discard_staged(&variant_update);
-        return Err(format!("Could not install the updated skill: {error}"));
+        let note = if trashed.put_back(library_path).is_err() {
+            " The current version is in the trash; restore it from there."
+        } else {
+            ""
+        };
+        return Err(format!("Could not install the updated skill: {error}.{note}"));
     }
 
     // Tools whose own version the repository no longer has fall back to the
@@ -1507,7 +1640,7 @@ fn github_url_in_line(line: &str) -> Option<String> {
 }
 
 /// The skill's name as written in a SKILL.md, if it has one.
-fn skill_md_name(contents: &str) -> Option<String> {
+pub(crate) fn skill_md_name(contents: &str) -> Option<String> {
     let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
     let mut lines = contents.lines();
     if lines.next().map(str::trim_end) != Some("---") {
@@ -1566,14 +1699,14 @@ fn find_skill_subdir(
         .ok_or_else(|| format!("Couldn't find the skill \"{skill_name}\" in that repository."))
 }
 
-/// Link a library skill that names a GitHub repository in its SKILL.md to that
-/// repository, and update it to the latest version there. Afterwards it is a
-/// regular GitHub-sourced skill (update checks work as usual).
-fn update_from_detected_source(
+/// The latest version of a library skill that names a GitHub repository in
+/// its SKILL.md. Installing it links the skill to that repository: afterwards
+/// it is a regular GitHub-sourced skill (update checks work as usual).
+fn prepare_detected_source(
     library_path: &Path,
     data_root: &Path,
-    target_profiles: &[(String, String, PathBuf)],
-) -> Result<UpdateResult, String> {
+    staging_parent: &Path,
+) -> Result<PreparedUpdate, String> {
     let url = detected_source_url(library_path, &series::read_links(data_root)?)
         .ok_or_else(|| "This skill has no GitHub source to update from.".to_string())?;
     let parsed = parse_github_url(&url)?;
@@ -1618,18 +1751,10 @@ fn update_from_detected_source(
         }
     }
 
-    let staging_parent = unique_staging(data_root)?;
     let staging_skill = staging_parent.join(safe_folder_name(&folder_name, "github-skill"));
-    let prepared = (|| {
-        snapshot::extract_subdir(snapshot.as_mut(), &subdir, &staging_skill)?;
-        if !staging_skill.join("SKILL.md").is_file() {
-            return Err(format!("No SKILL.md was found at '{subdir}' in the repository."));
-        }
-        Ok(())
-    })();
-    if let Err(error) = prepared {
-        let _ = fs::remove_dir_all(&staging_parent);
-        return Err(error);
+    snapshot::extract_subdir(snapshot.as_mut(), &subdir, &staging_skill)?;
+    if !staging_skill.join("SKILL.md").is_file() {
+        return Err(format!("No SKILL.md was found at '{subdir}' in the repository."));
     }
 
     let source = GithubSource {
@@ -1643,11 +1768,8 @@ fn update_from_detected_source(
         url: canonical_url(&parsed.owner, &parsed.repo, &git_ref, &subdir),
         variants: BTreeMap::new(),
     };
-    let variant_update = stage_variant_update(snapshot.as_mut(), &subdir, data_root);
-    let outcome =
-        apply_skill_update(library_path, &staging_skill, &source, &commit, data_root, target_profiles, variant_update);
-    let _ = fs::remove_dir_all(&staging_parent);
-    outcome
+    let variant_update = stage_variant_update(snapshot.as_mut(), &subdir, staging_parent);
+    Ok(PreparedUpdate { staging_skill, source, new_commit: commit, variant_update })
 }
 
 fn read_source_file(dir: &Path) -> Option<GithubSource> {
@@ -2229,6 +2351,57 @@ mod tests {
     }
 
     #[test]
+    fn an_update_preview_installs_what_was_shown_unless_the_skill_changed_since() {
+        let data_root = unique_temp_dir("update-preview");
+        let library = data_root.join("library").join("foo");
+        fs::create_dir_all(&library).unwrap();
+        fs::write(library.join("SKILL.md"), "---\nname: foo\n---\nold\n").unwrap();
+        write_source_file(&library, &sample_source()).unwrap();
+
+        let stage = |body: &str| {
+            let staging_parent = data_root.join(format!("{PREVIEW_PREFIX}-{}", unix_ms()));
+            let staging_skill = staging_parent.join("foo");
+            fs::create_dir_all(&staging_skill).unwrap();
+            fs::write(staging_skill.join("SKILL.md"), format!("---\nname: foo\n---\n{body}\n")).unwrap();
+            fs::write(staging_skill.join("run.py"), "print(1)\n").unwrap();
+            let update = PreparedUpdate {
+                staging_skill,
+                source: sample_source(),
+                new_commit: "new2222222222222222222222222222222222222".to_string(),
+                variant_update: None,
+            };
+            start_preview(&library, &staging_parent, update).unwrap()
+        };
+
+        let preview = stage("new");
+        assert_eq!((preview.current.as_str(), preview.latest.as_str()), ("old1111", "new2222"));
+        let changed: Vec<(&str, &str)> =
+            preview.changes.iter().map(|change| (change.path.as_str(), change.change.as_str())).collect();
+        assert_eq!(changed, [("SKILL.md", "modified"), ("run.py", "added")], "the source file is not a change");
+
+        // Edited after looking: nothing is installed and the download is dropped.
+        fs::write(library.join("SKILL.md"), "---\nname: foo\n---\nedited\n").unwrap();
+        assert!(apply_preview_with(&preview.id, &data_root, &[]).unwrap_err().contains("changed after"));
+        assert!(!data_root.join(&preview.id).exists());
+        assert!(apply_preview_with(&preview.id, &data_root, &[]).unwrap_err().contains("closed"));
+
+        let preview = stage("new");
+        let result = apply_preview_with(&preview.id, &data_root, &[]).unwrap();
+        assert_eq!(result.new_commit, "new2222");
+        assert!(fs::read_to_string(library.join("SKILL.md")).unwrap().contains("new"));
+        assert!(library.join("run.py").is_file());
+        assert!(!data_root.join(&preview.id).exists());
+        let trashed = crate::trash::list_trash_in(&data_root);
+        assert!(trashed.iter().any(|item| item.reason == crate::trash::TrashReason::Updated), "old version kept");
+
+        // A preview that is closed leaves nothing behind.
+        let preview = stage("newer");
+        discard_update_preview(preview.id.clone()).unwrap();
+        assert!(!data_root.join(&preview.id).exists());
+        let _ = fs::remove_dir_all(&data_root);
+    }
+
+    #[test]
     fn detecting_versions_later_keeps_them_and_refreshes_enabled_tools() {
         use crate::variants::tests::build_zip as repo_zip;
         let data_root = unique_temp_dir("detect-variants");
@@ -2490,8 +2663,7 @@ mod tests {
         // Links that can't be read would change where skills update from: say so instead.
         fs::write(data_root.join("series.json"), "{ \"links\": { }, }").unwrap();
         assert!(check_skill_updates_with_root(&data_root).unwrap_err().contains("series.json could not be read"));
-        let target_profiles: Vec<(String, String, PathBuf)> = Vec::new();
-        assert!(update_from_detected_source(&plain, &data_root, &target_profiles).is_err());
+        assert!(prepare_detected_source(&plain, &data_root, &data_root.join("staging")).is_err());
 
         fs::remove_dir_all(&data_root).unwrap();
     }

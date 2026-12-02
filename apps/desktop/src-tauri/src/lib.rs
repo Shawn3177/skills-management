@@ -4,6 +4,7 @@ use std::sync::Mutex;
 mod account;
 mod catalog;
 mod compat;
+mod diff;
 mod fs_ops;
 mod github;
 mod library;
@@ -22,7 +23,7 @@ use github::{
     check_skill_updates as check_skill_updates_impl, import_from_github as import_from_github_impl,
     find_skill_sources as find_skill_sources_impl, import_github_skills as import_github_skills_impl, link_github_series as link_github_series_impl,
     update_skill_from_github as update_skill_from_github_impl, BatchImportResult, FindSourcesResult, GithubImportResult, LinkSeriesResult,
-    SkillUpdateStatus, UpdateResult,
+    SkillUpdateStatus, UpdatePreview, UpdateResult,
 };
 use library::{import_skill_to_library as import_skill_to_library_impl, ImportResult};
 use pack::{
@@ -37,7 +38,7 @@ use targets::{
     set_skill_targets_bulk as set_skill_targets_bulk_impl, BulkToggleResult, RemoveResult,
     TargetToggleResult,
 };
-use trash::{PurgeResult, TrashSummary};
+use trash::{PurgeResult, RestoreResult, TrashItem, TrashSummary};
 
 /// Commands that write to the library, tool folders, or trash run one at a
 /// time. They now run off the UI thread, so without this two of them (say a
@@ -237,6 +238,21 @@ async fn update_skill_from_github(library_path: String) -> Result<UpdateResult, 
 }
 
 #[tauri::command]
+async fn preview_skill_update(library_path: String) -> Result<UpdatePreview, String> {
+    run_write(move || github::preview_skill_update(library_path)).await
+}
+
+#[tauri::command]
+async fn apply_update_preview(id: String) -> Result<UpdateResult, String> {
+    run_write(move || github::apply_update_preview(id)).await
+}
+
+#[tauri::command]
+async fn discard_update_preview(id: String) -> Result<(), String> {
+    run_write(move || github::discard_update_preview(id)).await
+}
+
+#[tauri::command]
 async fn detect_skill_variants(library_path: String) -> Result<github::DetectVariantsResult, String> {
     run_write(move || github::detect_skill_variants(library_path)).await
 }
@@ -301,6 +317,21 @@ async fn get_trash_summary(older_than_days: u32) -> Result<TrashSummary, String>
 #[tauri::command]
 async fn purge_trash(older_than_days: u32) -> Result<PurgeResult, String> {
     run_write(move || trash::purge_trash(older_than_days)).await
+}
+
+#[tauri::command]
+async fn list_trash() -> Result<Vec<TrashItem>, String> {
+    run_blocking(trash::list_trash).await
+}
+
+#[tauri::command]
+async fn restore_trash_entry(id: String, replace_current: bool) -> Result<RestoreResult, String> {
+    run_write(move || trash::restore_trash_entry(id, replace_current)).await
+}
+
+#[tauri::command]
+async fn compare_trash_entry(id: String) -> Result<Vec<diff::FileChange>, String> {
+    run_blocking(move || trash::compare_trash_entry(id)).await
 }
 
 #[tauri::command]
@@ -371,6 +402,9 @@ pub fn run() {
             unlink_github_series,
             check_skill_updates,
             update_skill_from_github,
+            preview_skill_update,
+            apply_update_preview,
+            discard_update_preview,
             detect_skill_variants,
             set_skill_variant_choice,
             check_skill_compat,
@@ -381,6 +415,9 @@ pub fn run() {
             import_skillpack,
             get_trash_summary,
             purge_trash,
+            list_trash,
+            restore_trash_entry,
+            compare_trash_entry,
             list_program_updates,
             set_program_update,
             remove_program_update,

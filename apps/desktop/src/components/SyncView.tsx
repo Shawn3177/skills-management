@@ -30,6 +30,8 @@ type Props = {
   onCheck: () => void;
   onUpdateAll: () => void;
   onUpdate: (status: SkillUpdateStatus) => void;
+  /** Download the new version and show what changed before installing it. */
+  onPreview: (status: SkillUpdateStatus) => void;
   onRunProgram: (program: ProgramUpdate) => void;
   onExportAll: () => void;
 };
@@ -61,6 +63,7 @@ export function SyncView({
   onCheck,
   onUpdateAll,
   onUpdate,
+  onPreview,
   onRunProgram,
   onExportAll,
 }: Props) {
@@ -129,6 +132,16 @@ export function SyncView({
                     <span className="muted small">
                       {status.state === "source-detected" ? t("updates.detected") : t("updates.refreshHint")}
                     </span>
+                    <button
+                      type="button"
+                      className="button small"
+                      disabled={busy}
+                      aria-label={t("updates.previewFor", { skill: status.skillName })}
+                      title={t("updates.previewHint")}
+                      onClick={() => onPreview(status)}
+                    >
+                      {t("updates.preview")}
+                    </button>
                     <button
                       type="button"
                       className="button primary small"
