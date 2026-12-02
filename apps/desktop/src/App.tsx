@@ -1001,7 +1001,8 @@ function App() {
           : item,
       ),
     );
-    setView({ name: "sync" });
+    // Back to the list, unless the user already went elsewhere while it installed.
+    setView((current) => (current.name === "preview" ? { name: "sync" } : current));
     setNotice({ kind: "success", text: t("updates.updated", { skill: status.skillName }) });
     await loadSkills();
   }
@@ -1363,6 +1364,7 @@ function App() {
             status={view.status}
             describeError={describeError}
             onApplied={() => void previewApplied(view.status)}
+            onFailedElsewhere={(text) => setNotice({ kind: "error", text })}
             onCancel={goBack}
           />
         ) : null}

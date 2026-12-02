@@ -22,12 +22,15 @@ export function UpdatePreviewView({
   status,
   describeError,
   onApplied,
+  onFailedElsewhere,
   onCancel,
 }: {
   t: TFunction;
   status: SkillUpdateStatus;
   describeError: (error: unknown) => string;
   onApplied: () => void;
+  /** Installing failed after the user left this page: the app says so instead. */
+  onFailedElsewhere: (message: string) => void;
   onCancel: () => void;
 }) {
   const [phase, setPhase] = useState<Phase>({ name: "loading" });
@@ -35,6 +38,13 @@ export function UpdatePreviewView({
   const [applying, setApplying] = useState(false);
   // The download still waiting on the backend, dropped when the page closes.
   const open = useRef<string | null>(null);
+  const shown = useRef(true);
+  useEffect(() => {
+    shown.current = true;
+    return () => {
+      shown.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     let live = true;
@@ -75,14 +85,16 @@ export function UpdatePreviewView({
     } catch (error) {
       console.error("apply_update_preview failed", error);
       const reason = errorText(error);
-      setPhase({
-        name: "error",
-        message: reason.includes(PREVIEW_CHANGED)
-          ? t("preview.changed")
-          : reason.includes(PREVIEW_CLOSED)
-            ? t("preview.closed")
-            : describeError(error),
-      });
+      const message = reason.includes(PREVIEW_CHANGED)
+        ? t("preview.changed")
+        : reason.includes(PREVIEW_CLOSED)
+          ? t("preview.closed")
+          : describeError(error);
+      if (shown.current) {
+        setPhase({ name: "error", message });
+      } else {
+        onFailedElsewhere(message);
+      }
     } finally {
       setApplying(false);
     }

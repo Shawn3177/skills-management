@@ -2241,6 +2241,45 @@ describe("App", () => {
     expect(calls("update_skill_from_github")).toHaveLength(0);
   });
 
+  it("still reports an update that fails after its page was left", async () => {
+    let fail: (reason: unknown) => void = () => undefined;
+    mockBackend({
+      check_skill_updates: () => [reviewUpdate],
+      preview_skill_update: () => ({
+        id: ".update-preview-1",
+        libraryPath: review.sourcePath,
+        current: "a1b2c3d",
+        latest: "e4f5a6b",
+        changes: [],
+      }),
+      apply_update_preview: () =>
+        new Promise((_, reject) => {
+          fail = reject;
+        }),
+      discard_update_preview: () => null,
+    });
+    await renderApp();
+
+    fireEvent.click(screen.getByRole("button", { name: "Packages and sync" }));
+    fireEvent.click(screen.getByRole("button", { name: "Check for updates" }));
+    fireEvent.click(await screen.findByRole("button", { name: "See changes: code-review" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Update to this version" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Update to this version" }));
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    await waitFor(() => expect(calls("apply_update_preview")).toHaveLength(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(screen.getByRole("heading", { level: 1, name: "Packages and sync" })).toBeInTheDocument();
+    fail("The skill changed after you looked at the update. Look at the changes again.");
+    expect(
+      await screen.findByText(
+        "The skill changed on this computer after the download, so nothing was installed to avoid overwriting it. Download again to see the changes.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 1, name: "Packages and sync" })).toBeInTheDocument();
+    expect(calls("discard_update_preview")).toHaveLength(0);
+  });
+
   it("explains a skill that changed after its update was shown, and downloads again", async () => {
     let previews = 0;
     mockBackend({

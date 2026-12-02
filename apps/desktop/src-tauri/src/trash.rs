@@ -332,8 +332,20 @@ fn record_from_label(label: &str) -> Option<TrashRecord> {
     Some(TrashRecord::tool(id, folder, reason))
 }
 
+/// A single folder name that stays inside its parent. Windows drops a
+/// trailing dot or space (`...` would be the parent itself) and maps device
+/// names such as `NUL` elsewhere, so those are refused too.
 fn is_plain_folder_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':'])
+    const RESERVED: [&str; 22] = [
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1",
+        "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ];
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_lowercase();
+    !name.is_empty()
+        && !name.ends_with(['.', ' '])
+        && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        && !name.chars().any(char::is_control)
+        && !RESERVED.contains(&stem.as_str())
 }
 
 fn read_entry(path: &Path) -> Option<Entry> {
@@ -378,11 +390,22 @@ fn read_entries(data_root: &Path) -> Vec<Entry> {
 /// Entries the user can bring back: library skills, and their own folders
 /// that a tool's copy replaced. Managed copies are left out (the library still
 /// has them), as are a skill's tool versions (they go back with the skill).
-fn restorable(record: &TrashRecord) -> bool {
-    match record.kind {
+/// Both kinds had a SKILL.md when they were set aside, so a folder without one
+/// (an entry shell left behind) is never offered.
+fn restorable(entry: &Entry) -> bool {
+    let kind = match entry.record.kind {
         TrashKind::Library => true,
-        TrashKind::Tool => record.reason == TrashReason::Replaced,
+        TrashKind::Tool => entry.record.reason == TrashReason::Replaced,
         TrashKind::Variants => false,
+    };
+    kind && entry.content.join("SKILL.md").is_file()
+}
+
+/// When putting the displaced folder back fails too, say where it is.
+fn put_back_or_say(displaced: Option<Trashed>, destination: &Path, error: String) -> String {
+    match displaced.map(|displaced| displaced.put_back(destination)) {
+        Some(Err(_)) => format!("{error} What was there is in the trash; restore it from there."),
+        _ => error,
     }
 }
 
@@ -428,7 +451,7 @@ fn list_with_roots(data_root: &Path, roots: &[(&str, PathBuf)]) -> Result<Vec<Tr
     let programs = crate::programs::program_skill_names(data_root)?;
     let mut items: Vec<TrashItem> = read_entries(data_root)
         .into_iter()
-        .filter(|entry| restorable(&entry.record))
+        .filter(restorable)
         .map(|entry| {
             let record = &entry.record;
             let (occupied, blocked) = match record.kind {
@@ -527,7 +550,7 @@ fn restore_with_roots(
     replace_current: bool,
 ) -> Result<RestoreResult, String> {
     let entry = find_entry(data_root, id)?;
-    if !restorable(&entry.record) {
+    if !restorable(&entry) {
         return Err("That item can't be restored.".to_string());
     }
     match entry.record.kind {
@@ -571,19 +594,31 @@ fn restore_library_skill(
         None
     };
     if let Err(error) = fs::rename(&entry.content, &destination) {
-        if let Some(displaced) = displaced {
-            let _ = displaced.put_back(&destination);
-        }
-        return Err(format!("Could not restore {name}: {error}"));
+        return Err(put_back_or_say(displaced, &destination, format!("Could not restore {name}: {error}")));
     }
     remove_entry_shell(&entry.path);
 
+    // 4. Its tool versions go back too; if that fails the current ones stay.
     if let Some(versions) = versions {
         let current = crate::variants::variants_dir(data_root, &folder);
-        let cleared = !current.exists()
-            || move_to_trash(data_root, &current, &TrashRecord::variants(&folder, TrashReason::Restored)).is_ok();
-        if cleared && fs::rename(&versions.content, &current).is_ok() {
-            remove_entry_shell(&versions.path);
+        let set_aside = if current.exists() {
+            move_to_trash(data_root, &current, &TrashRecord::variants(&folder, TrashReason::Restored)).map(Some)
+        } else {
+            Ok(None)
+        };
+        if let Ok(set_aside) = set_aside {
+            let moved = current
+                .parent()
+                .map_or(Ok(()), fs::create_dir_all)
+                .and_then(|_| fs::rename(&versions.content, &current));
+            match moved {
+                Ok(()) => remove_entry_shell(&versions.path),
+                Err(_) => {
+                    if let Some(set_aside) = set_aside {
+                        let _ = set_aside.put_back(&current);
+                    }
+                }
+            }
         }
     }
 
@@ -595,6 +630,12 @@ fn restore_library_skill(
         for target_id in &entry.record.enabled_in {
             let Some(root) = root_for(roots, target_id) else { continue };
             let tool = targets::target_name_for(target_id).unwrap_or(target_id).to_string();
+            // Something of the same name came into the tool since: leave it,
+            // the user can enable the skill there by hand.
+            if root.join(&folder).exists() {
+                failed.push(tool);
+                continue;
+            }
             match targets::set_skill_target_enabled_with_root(&destination, target_id, true, data_root, root) {
                 Ok(_) => enabled.push(tool),
                 Err(_) => failed.push(tool),
@@ -641,10 +682,7 @@ fn restore_tool_folder(
         None
     };
     if let Err(error) = fs::rename(&entry.content, &destination) {
-        if let Some(displaced) = displaced {
-            let _ = displaced.put_back(&destination);
-        }
-        return Err(format!("Could not restore {name}: {error}"));
+        return Err(put_back_or_say(displaced, &destination, format!("Could not restore {name}: {error}")));
     }
     remove_entry_shell(&entry.path);
     Ok(RestoreResult {
@@ -766,6 +804,7 @@ mod tests {
         let roots = [("codex", codex.clone()), ("claude-code", claude.clone())];
         let skill = library_skill(&data_root, "docx", "v1");
         targets::set_skill_target_enabled_with_root(&skill, "codex", true, &data_root, &codex).unwrap();
+        targets::set_skill_target_enabled_with_root(&skill, "claude-code", true, &data_root, &claude).unwrap();
         let versions = crate::variants::variants_dir(&data_root, "docx").join("claude-code");
         fs::create_dir_all(&versions).unwrap();
         fs::write(versions.join("SKILL.md"), "claude version").unwrap();
@@ -776,13 +815,20 @@ mod tests {
         let items = list_with_roots(&data_root, &roots).unwrap();
         assert_eq!(items.len(), 1, "only the library skill is listed, not the copies: {items:?}");
         assert_eq!(items[0].id, removed.trash_id);
-        assert_eq!((items[0].reason, items[0].occupied, items[0].enabled_in.clone()), (TrashReason::Removed, false, vec!["codex".to_string()]));
+        assert_eq!(
+            (items[0].reason, items[0].occupied, items[0].enabled_in.clone()),
+            (TrashReason::Removed, false, vec!["codex".to_string(), "claude-code".to_string()])
+        );
+        // Since then the user put a folder of their own named docx in Claude Code.
+        fs::create_dir_all(claude.join("docx")).unwrap();
+        fs::write(claude.join("docx").join("SKILL.md.disabled"), "mine").unwrap();
+        fs::create_dir_all(codex.join("other")).unwrap();
 
         let restored = restore_with_roots(&data_root, &roots, &removed.trash_id, false).unwrap();
-        assert_eq!(restored.tools, ["Codex"]);
+        assert_eq!((restored.tools.clone(), restored.failed_tools.clone()), (vec!["Codex".to_string()], vec!["Claude Code".to_string()]));
         assert!(skill.join("SKILL.md").is_file());
         assert!(targets::is_managed_target_copy(&codex.join("docx"), &skill, "codex"));
-        assert!(!claude.join("docx").exists(), "only where it was enabled");
+        assert_eq!(fs::read_to_string(claude.join("docx").join("SKILL.md.disabled")).unwrap(), "mine", "left alone");
         assert_eq!(fs::read_to_string(versions.join("SKILL.md")).unwrap(), "claude version", "tool versions came back too");
         assert!(!trash_root(&data_root).join(&removed.trash_id).exists());
         let _ = fs::remove_dir_all(data_root);
@@ -871,6 +917,34 @@ mod tests {
         assert!(library_path(&data_root, "pdf-tools").join("SKILL.md").is_file());
         assert!(!legacy.exists());
         assert!(restore_with_roots(&data_root, &roots, "../library", false).is_err());
+        let _ = fs::remove_dir_all(data_root);
+    }
+
+    #[test]
+    fn names_windows_would_send_elsewhere_and_empty_entries_are_never_offered() {
+        for bad in ["...", "x.", "x ", "NUL", "con.md", "Lpt1", "a/b", "a\\b", "c:x", "a*b", ""] {
+            assert!(!is_plain_folder_name(bad), "{bad:?}");
+        }
+        for good in ["pdf-tools", "foo.bar", "console", "nul-tools", "代码审查"] {
+            assert!(is_plain_folder_name(good), "{good:?}");
+        }
+
+        let data_root = test_temp_dir("trash-restore-shells");
+        let roots: [(&str, PathBuf); 0] = [];
+        library_skill(&data_root, "pdf", "now");
+        // A record naming the library itself, and shells a restore or a crash left behind.
+        let parent = trash_root(&data_root).join("library-x-1718000000000");
+        fs::create_dir_all(parent.join("...")).unwrap();
+        write_json_store(&parent.join(RECORD_FILE), &TrashRecord::library("...", TrashReason::Removed)).unwrap();
+        fs::create_dir_all(trash_root(&data_root).join("library-pdf-1718000000001")).unwrap();
+        fs::write(trash_root(&data_root).join("library-pdf-1718000000001").join("desktop.ini"), "").unwrap();
+        fs::create_dir_all(trash_root(&data_root).join("library-pdf-1718000000002").join("pdf")).unwrap();
+
+        assert!(list_with_roots(&data_root, &roots).unwrap().is_empty());
+        for id in ["library-x-1718000000000", "library-pdf-1718000000001", "library-pdf-1718000000002"] {
+            assert!(restore_with_roots(&data_root, &roots, id, true).is_err(), "{id}");
+        }
+        assert!(fs::read_to_string(library_path(&data_root, "pdf").join("SKILL.md")).unwrap().contains("now"));
         let _ = fs::remove_dir_all(data_root);
     }
 

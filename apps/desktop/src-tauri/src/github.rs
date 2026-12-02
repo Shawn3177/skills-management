@@ -946,6 +946,7 @@ pub fn preview_skill_update(library_path: String) -> Result<UpdatePreview, Strin
 }
 
 fn start_preview(library_path: &Path, staging_parent: &Path, update: PreparedUpdate) -> Result<UpdatePreview, String> {
+    let fingerprint = crate::diff::fingerprint(library_path)?;
     let changes = crate::diff::compare_dirs(library_path, &update.staging_skill)?;
     let current = read_source_file(library_path).map(|source| short_sha(&source.synced_commit)).unwrap_or_default();
     let preview = UpdatePreview {
@@ -959,7 +960,7 @@ fn start_preview(library_path: &Path, staging_parent: &Path, update: PreparedUpd
         id: preview.id.clone(),
         library_path: library_path.to_path_buf(),
         staging_parent: staging_parent.to_path_buf(),
-        fingerprint: crate::diff::fingerprint(library_path)?,
+        fingerprint,
         update,
     };
     *PREVIEW.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(held);
@@ -1062,9 +1063,13 @@ fn apply_skill_update(
         }
     };
     if let Err(error) = fs::rename(new_skill_dir, library_path) {
-        let _ = trashed.put_back(library_path);
         discard_staged(&variant_update);
-        return Err(format!("Could not install the updated skill: {error}"));
+        let note = if trashed.put_back(library_path).is_err() {
+            " The current version is in the trash; restore it from there."
+        } else {
+            ""
+        };
+        return Err(format!("Could not install the updated skill: {error}.{note}"));
     }
 
     // Tools whose own version the repository no longer has fall back to the

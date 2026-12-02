@@ -10,11 +10,16 @@ use similar::{ChangeTag, TextDiff};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Text files larger than this are listed without their lines.
 const MAX_TEXT_BYTES: usize = 256 * 1024;
 /// Lines shown per file, so a large rewrite can't overwhelm the page.
 const MAX_LINES: usize = 2000;
+/// Lines shown in all; files past it are listed without their lines.
+const MAX_TOTAL_LINES: usize = 10_000;
+/// Time a line comparison may take before it settles for a rougher result.
+const DIFF_TIMEOUT: Duration = Duration::from_millis(500);
 /// Unchanged lines shown around each change.
 const CONTEXT: usize = 3;
 
@@ -53,6 +58,7 @@ pub fn compare_dirs(old: &Path, new: &Path) -> Result<Vec<FileChange>, String> {
     paths.dedup();
 
     let mut changes = Vec::new();
+    let mut shown = 0;
     for path in paths {
         let before = old_files.get(path).map(read_file).transpose()?;
         let after = new_files.get(path).map(read_file).transpose()?;
@@ -75,8 +81,10 @@ pub fn compare_dirs(old: &Path, new: &Path) -> Result<Vec<FileChange>, String> {
             });
             continue;
         };
-        let too_large = old_text.len() > MAX_TEXT_BYTES || new_text.len() > MAX_TEXT_BYTES;
+        let too_large =
+            old_text.len() > MAX_TEXT_BYTES || new_text.len() > MAX_TEXT_BYTES || shown >= MAX_TOTAL_LINES;
         let (lines, cut) = if too_large { (Vec::new(), true) } else { line_diff(old_text, new_text) };
+        shown += lines.len();
         changes.push(FileChange { path: path.clone(), change: change.to_string(), lines, truncated: cut, binary: false });
     }
     Ok(changes)
@@ -129,7 +137,7 @@ fn as_text(bytes: &[u8]) -> Option<&str> {
 }
 
 fn line_diff(old: &str, new: &str) -> (Vec<DiffLine>, bool) {
-    let diff = TextDiff::from_lines(old, new);
+    let diff = TextDiff::configure().timeout(DIFF_TIMEOUT).diff_lines(old, new);
     let mut lines = Vec::new();
     for (index, group) in diff.grouped_ops(CONTEXT).iter().enumerate() {
         if index > 0 || group.first().is_some_and(|op| op.old_range().start > 0) {
@@ -204,6 +212,26 @@ mod tests {
         assert!(changes[1].binary && changes[1].lines.is_empty());
         assert_eq!(changes[2].lines[0].kind, "add");
 
+        let _ = fs::remove_dir_all(old);
+        let _ = fs::remove_dir_all(new);
+    }
+
+    #[test]
+    fn stops_showing_lines_once_enough_are_shown() {
+        let old = test_temp_dir("diff-many-old");
+        let new = test_temp_dir("diff-many-new");
+        let lines = |tag: &str| -> String { (0..MAX_LINES).map(|line| format!("{tag} {line}\n")).collect() };
+        let files = MAX_TOTAL_LINES / MAX_LINES + 1;
+        for index in 0..files {
+            write(&old, &format!("f{index}.md"), lines("old").as_bytes());
+            write(&new, &format!("f{index}.md"), lines("new").as_bytes());
+        }
+
+        let changes = compare_dirs(&old, &new).unwrap();
+        assert_eq!(changes.len(), files);
+        assert!(changes.iter().map(|change| change.lines.len()).sum::<usize>() <= MAX_TOTAL_LINES);
+        let last = changes.last().unwrap();
+        assert!(last.lines.is_empty() && last.truncated, "still listed, without lines");
         let _ = fs::remove_dir_all(old);
         let _ = fs::remove_dir_all(new);
     }
