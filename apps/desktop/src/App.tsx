@@ -548,8 +548,11 @@ function App() {
         }
       } else if (request.kind === "github") {
         libraryPaths.push((await api.importFromGithub(request.url)).libraryPath);
-      } else if (request.kind === "github-many") {
-        const result = await api.importGithubSkills(request.urls);
+      } else if (request.kind === "github-many" || request.kind === "market") {
+        const result =
+          request.kind === "market"
+            ? await api.importMarketSkills(request.items)
+            : await api.importGithubSkills(request.urls);
         libraryPaths.push(...result.imported.map((item) => item.libraryPath));
         if (result.failed.length > 0) {
           failed += result.failed.length;

@@ -133,7 +133,7 @@ v1 Windows 优先，但按可公开分发的软件设计，预留 macOS / Linux 
 
 ## Assumptions
 
-- v1 本地优先，不做账号系统、在线 marketplace 和云同步。
+- v1 本地优先，不做账号系统和云同步。不自建技能市场，浏览公开技能用 skills.sh（见 `docs/superpowers/specs/2026-12-02-skill-market-design.md`）。
 - VS Code “多扩展适配”先做成预设 + 手动路径框架，不承诺每个扩展都有完全相同的启停语义。
 - skill 以 Agent Skills 开放目录格式为核心。
 - 公开发布时先支持 Windows，后续再补 macOS / Linux 打包和签名。

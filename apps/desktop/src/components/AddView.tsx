@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Package, Plus } from "lucide-react";
+import { AlertTriangle, Package, Plus } from "lucide-react";
 import type { TFunction } from "../i18n/useLocale";
-import { api, errorText, type GithubAccount, type GithubCatalog } from "../lib/api";
+import { api, errorText, type GithubAccount, type GithubCatalog, type MarketItem, type MarketSkill } from "../lib/api";
 import { folderName, tools, type SkillRecord, type ToolId } from "../lib/skills";
+import { isRisky, MarketPicker } from "./MarketPicker";
 import { MyGithubPicker } from "./MyGithubPicker";
 import { Chip } from "./ui";
 
@@ -11,9 +12,13 @@ export type AddRequest =
   | { kind: "local"; paths: string[]; enableIn: ToolId[] }
   | { kind: "github"; url: string; enableIn: ToolId[] }
   | { kind: "github-many"; urls: string[]; enableIn: ToolId[] }
+  | { kind: "market"; items: MarketItem[]; enableIn: ToolId[] }
   | { kind: "pack"; path: string; enableIn: ToolId[] };
 
-type Source = "local" | "github" | "mine" | "pack";
+type Source = "market" | "local" | "github" | "mine" | "pack";
+
+/** Skills to confirm before adding: scanners flagged them, or their results could not be read. */
+type RiskQuestion = { risky: string[]; unknown: string[] };
 
 type Props = {
   t: TFunction;
@@ -33,8 +38,11 @@ type Props = {
 
 export function AddView(props: Props) {
   const { t, library, working, onSubmit, onCancel, onError } = props;
-  const [source, setSource] = useState<Source>("local");
+  const [source, setSource] = useState<Source>("market");
   const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [marketPicked, setMarketPicked] = useState<Map<string, MarketSkill>>(new Map());
+  const [checkingRisk, setCheckingRisk] = useState(false);
+  const [riskQuestion, setRiskQuestion] = useState<RiskQuestion | null>(null);
   const [folder, setFolder] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
   const [candidates, setCandidates] = useState<SkillRecord[]>([]);
@@ -104,28 +112,37 @@ export function AddView(props: Props) {
   const enabledTools = [...enableIn];
   const canSubmit =
     !working &&
-    (source === "local"
-      ? selected.size > 0
-      : source === "github"
-        ? githubUrl.trim().length > 0
-        : source === "mine"
-          ? picked.size > 0
-          : Boolean(packPath));
+    !checkingRisk &&
+    (source === "market"
+      ? marketPicked.size > 0
+      : source === "local"
+        ? selected.size > 0
+        : source === "github"
+          ? githubUrl.trim().length > 0
+          : source === "mine"
+            ? picked.size > 0
+            : Boolean(packPath));
   const submitLabel = working
     ? t("add.working")
-    : source === "local"
-      ? t("add.submitCount", { count: selected.size })
-      : source === "mine"
-        ? t("add.submitCount", { count: picked.size })
-      : source === "pack"
-        ? t("add.submitPack")
-        : t("add.submit");
+    : checkingRisk
+      ? t("market.checking")
+      : source === "market"
+        ? t("add.submitCount", { count: marketPicked.size })
+        : source === "local"
+          ? t("add.submitCount", { count: selected.size })
+          : source === "mine"
+            ? t("add.submitCount", { count: picked.size })
+            : source === "pack"
+              ? t("add.submitPack")
+              : t("add.submit");
 
   function submit() {
     if (!canSubmit) {
       return;
     }
-    if (source === "local") {
+    if (source === "market") {
+      void submitMarket(false);
+    } else if (source === "local") {
       onSubmit({ kind: "local", paths: [...selected], enableIn: enabledTools });
     } else if (source === "github") {
       onSubmit({ kind: "github", url: githubUrl.trim(), enableIn: enabledTools });
@@ -136,7 +153,46 @@ export function AddView(props: Props) {
     }
   }
 
+  /** Skills a scanner flagged (or whose results can't be read) are added only after asking. */
+  async function submitMarket(confirmed: boolean) {
+    const skills = [...marketPicked.values()];
+    if (!confirmed) {
+      setCheckingRisk(true);
+      const verdicts = await Promise.all(
+        skills.map((skill) =>
+          api.marketAudits(skill.source, skill.skillId).then(
+            (audits) => (isRisky(audits) ? "risky" : "ok"),
+            () => "unknown",
+          ),
+        ),
+      );
+      setCheckingRisk(false);
+      const named = (verdict: string) => skills.filter((_, index) => verdicts[index] === verdict).map((skill) => skill.name);
+      const question = { risky: named("risky"), unknown: named("unknown") };
+      if (question.risky.length > 0 || question.unknown.length > 0) {
+        setRiskQuestion(question);
+        return;
+      }
+    }
+    setRiskQuestion(null);
+    onSubmit({
+      kind: "market",
+      items: skills.map(({ source: repository, skillId, name }) => ({ source: repository, skillId, name })),
+      enableIn: enabledTools,
+    });
+  }
+
+  const separator = t("compat.separator");
+  const riskText = riskQuestion
+    ? [
+        riskQuestion.risky.length > 0 ? t("market.riskAsk", { list: riskQuestion.risky.join(separator) }) : "",
+        riskQuestion.unknown.length > 0 ? t("market.unknownAsk", { list: riskQuestion.unknown.join(separator) }) : "",
+        t("market.addAnywayAsk"),
+      ].join("")
+    : "";
+
   const sources: Array<{ id: Source; label: string; hint: string }> = [
+    { id: "market", label: t("add.market"), hint: t("add.marketHint") },
     { id: "local", label: t("add.local"), hint: t("add.localHint") },
     { id: "github", label: t("add.github"), hint: t("add.githubHint") },
     { id: "mine", label: t("add.mine"), hint: t("add.mineHint") },
@@ -164,6 +220,7 @@ export function AddView(props: Props) {
                 pressed={source === item.id}
                 onClick={() => {
                   setSource(item.id);
+                  setRiskQuestion(null);
                   // The first visit reads the account's repositories once.
                   if (item.id === "mine" && !props.catalog && !props.catalogLoading && props.account?.login) {
                     props.onRefreshCatalog();
@@ -176,6 +233,20 @@ export function AddView(props: Props) {
             </div>
             <span className="field-hint">{sources.find((item) => item.id === source)?.hint}</span>
           </div>
+
+          {source === "market" ? (
+            <MarketPicker
+              t={t}
+              locale={props.locale}
+              library={library}
+              selected={marketPicked}
+              onSelectedChange={(next) => {
+                setMarketPicked(next);
+                setRiskQuestion(null);
+              }}
+              onOpenUrl={props.onOpenUrl}
+            />
+          ) : null}
 
           {source === "local" ? (
             <div className="field-group">
@@ -279,14 +350,32 @@ export function AddView(props: Props) {
       </div>
 
       <footer className="page-footer">
-        <span className="spacer" />
-        <button type="button" className="button ghost" onClick={onCancel}>
-          {t("actions.cancel")}
-        </button>
-        <button type="button" className="button primary" disabled={!canSubmit} onClick={submit}>
-          <Plus size={15} strokeWidth={2.4} aria-hidden="true" />
-          {submitLabel}
-        </button>
+        {riskQuestion ? (
+          <>
+            <span className="risk-question" role="alert">
+              <AlertTriangle size={15} strokeWidth={2.2} aria-hidden="true" />
+              {riskText}
+            </span>
+            <span className="spacer" />
+            <button type="button" className="button ghost" onClick={() => setRiskQuestion(null)}>
+              {t("market.goBack")}
+            </button>
+            <button type="button" className="button primary" disabled={working} onClick={() => void submitMarket(true)}>
+              {t("market.addAnyway")}
+            </button>
+          </>
+        ) : (
+          <>
+            <span className="spacer" />
+            <button type="button" className="button ghost" onClick={onCancel}>
+              {t("actions.cancel")}
+            </button>
+            <button type="button" className="button primary" disabled={!canSubmit} onClick={submit}>
+              <Plus size={15} strokeWidth={2.4} aria-hidden="true" />
+              {submitLabel}
+            </button>
+          </>
+        )}
       </footer>
     </>
   );

@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-const USER_AGENT: &str = concat!("skills-manage/", env!("CARGO_PKG_VERSION"));
+pub(crate) const USER_AGENT: &str = concat!("skills-manage/", env!("CARGO_PKG_VERSION"));
 const MAX_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024; // 100 MB compressed
 
 /// A parsed `github.com` URL pointing at a repo, a `/tree/<ref>/<subdir>`, or
@@ -505,12 +505,35 @@ pub struct BatchImportResult {
     pub failed: Vec<FailedImport>,
 }
 
+/// Repository archives downloaded during one batch import, one per repository
+/// and branch, each at the branch head.
+#[derive(Default)]
+struct Archives(Vec<(String, String, Vec<u8>)>);
+
+impl Archives {
+    /// The head commit of `git_ref` and its archive, downloaded on first use.
+    fn fetch(&mut self, agent: &ureq::Agent, owner: &str, repo: &str, git_ref: &str) -> Result<(&str, &[u8]), String> {
+        let key = format!("{owner}/{repo}@{git_ref}").to_lowercase();
+        let index = match self.0.iter().position(|(known, _, _)| *known == key) {
+            Some(index) => index,
+            None => {
+                let head = latest_commit(agent, owner, repo, git_ref, "").map_err(|error| error.message())?;
+                let bytes = download_zipball(agent, owner, repo, &head).map_err(|error| error.message())?;
+                self.0.push((key, head, bytes));
+                self.0.len() - 1
+            }
+        };
+        let (_, head, bytes) = &self.0[index];
+        Ok((head, bytes))
+    }
+}
+
 /// Import several skills from GitHub. Skills from the same repository and
 /// branch share one download; each records the last commit of its own folder.
 pub fn import_github_skills(urls: Vec<String>) -> Result<BatchImportResult, String> {
     let data_root = default_data_root()?;
     let agent = build_agent()?;
-    let mut archives: Vec<(String, String, Vec<u8>)> = Vec::new();
+    let mut archives = Archives::default();
     let mut result = BatchImportResult { imported: Vec::new(), failed: Vec::new() };
 
     for url in urls {
@@ -518,16 +541,7 @@ pub fn import_github_skills(urls: Vec<String>) -> Result<BatchImportResult, Stri
             let parsed = parse_github_url(&url)?;
             let (git_ref, subdir, path_commit) =
                 resolve_ref_and_commit(&agent, &parsed).map_err(|error| error.message())?;
-            let key = format!("{}/{}@{git_ref}", parsed.owner, parsed.repo).to_lowercase();
-            if !archives.iter().any(|(known, _, _)| *known == key) {
-                let head = latest_commit(&agent, &parsed.owner, &parsed.repo, &git_ref, "")
-                    .map_err(|error| error.message())?;
-                let bytes = download_zipball(&agent, &parsed.owner, &parsed.repo, &head)
-                    .map_err(|error| error.message())?;
-                archives.push((key.clone(), head, bytes));
-            }
-            let (_, head, zip_bytes) =
-                archives.iter().find(|(known, _, _)| *known == key).expect("archive was just added");
+            let (head, zip_bytes) = archives.fetch(&agent, &parsed.owner, &parsed.repo, &git_ref)?;
             let mut snapshot = open_snapshot(&agent, &parsed.owner, &parsed.repo, head, zip_bytes, &subdir)?;
             // The branch head holds the same folder content as the folder's own
             // last commit, which is what update checks compare against.
@@ -539,6 +553,82 @@ pub fn import_github_skills(urls: Vec<String>) -> Result<BatchImportResult, Stri
         }
     }
     Ok(result)
+}
+
+/// A skill as a catalog lists it: its repository on GitHub, the `name` in its
+/// SKILL.md, and the catalog's id for it (often the folder name).
+#[derive(Debug, Clone)]
+pub struct NamedSkill {
+    pub owner: String,
+    pub repo: String,
+    pub name: String,
+    pub folder: String,
+}
+
+/// Import skills known only by repository and name (from a catalog such as
+/// skills.sh) from each repository's default branch. The folder is looked up
+/// in the downloaded repository; after that each is an ordinary GitHub skill.
+pub fn import_named_skills(skills: Vec<NamedSkill>) -> Result<BatchImportResult, String> {
+    import_named_skills_with_root(skills, &default_data_root()?)
+}
+
+fn import_named_skills_with_root(skills: Vec<NamedSkill>, data_root: &Path) -> Result<BatchImportResult, String> {
+    let agent = build_agent()?;
+    let mut branches: BTreeMap<String, String> = BTreeMap::new();
+    let mut archives = Archives::default();
+    let mut result = BatchImportResult { imported: Vec::new(), failed: Vec::new() };
+
+    for skill in skills {
+        let outcome = (|| {
+            let parsed = parse_github_url(&format!("https://github.com/{}/{}", skill.owner, skill.repo))?;
+            let key = format!("{}/{}", parsed.owner, parsed.repo).to_lowercase();
+            let git_ref = match branches.get(&key) {
+                Some(branch) => branch.clone(),
+                None => {
+                    let branch = resolve_default_branch(&agent, &parsed.owner, &parsed.repo)
+                        .map_err(|error| error.message())?;
+                    branches.insert(key, branch.clone());
+                    branch
+                }
+            };
+            let (head, zip_bytes) = archives.fetch(&agent, &parsed.owner, &parsed.repo, &git_ref)?;
+            let subdir = locate_skill(&agent, &parsed.owner, &parsed.repo, head, zip_bytes, &skill.name, &skill.folder)?;
+            let path_commit = latest_commit(&agent, &parsed.owner, &parsed.repo, &git_ref, &subdir)
+                .map_err(|error| error.message())?;
+            let mut snapshot = open_snapshot(&agent, &parsed.owner, &parsed.repo, head, zip_bytes, &subdir)?;
+            let located = GithubRef { ref_name: Some(git_ref.clone()), subdir: subdir.clone(), ..parsed };
+            install_from_snapshot(snapshot.as_mut(), &located, &git_ref, &subdir, &path_commit, data_root)
+        })();
+        match outcome {
+            Ok(imported) => result.imported.push(imported),
+            Err(error) => result.failed.push(FailedImport {
+                url: format!("https://github.com/{}/{}", skill.owner, skill.repo),
+                error,
+            }),
+        }
+    }
+    Ok(result)
+}
+
+/// The folder of the skill `name` at `commit`: looked up in the archive, else
+/// in the full file list (archives leave out export-ignored folders).
+fn locate_skill(
+    agent: &ureq::Agent,
+    owner: &str,
+    repo: &str,
+    commit: &str,
+    zip_bytes: &[u8],
+    name: &str,
+    folder: &str,
+) -> Result<String, String> {
+    let error = match find_skill_subdir(&mut ZipSnapshot::new(zip_bytes)?, name, folder) {
+        Ok(subdir) => return Ok(subdir),
+        Err(error) => error,
+    };
+    let Ok(mut tree) = tree_snapshot(agent, owner, repo, commit, zip_bytes) else {
+        return Err(error);
+    };
+    find_skill_subdir(&mut tree, name, folder)
 }
 
 /// Find the ref, subdir and latest commit for a parsed URL. For `/tree/a/b/c`
@@ -1430,7 +1520,9 @@ fn skill_md_name(contents: &str) -> Option<String> {
 
 /// Find the folder (relative to the repository root) that holds the skill:
 /// a SKILL.md whose `name` matches, else a folder with the same name, else the
-/// only SKILL.md in the repository.
+/// only SKILL.md in the repository. When several match (another tool's version
+/// under `.claude/skills/…`, a copy deeper down), the shallowest folder outside
+/// hidden folders wins.
 fn find_skill_subdir(snapshot: &mut dyn RepoSnapshot, skill_name: &str, folder_name: &str) -> Result<String, String> {
     let dirs: Vec<String> = snapshot
         .files()
@@ -1450,12 +1542,15 @@ fn find_skill_subdir(snapshot: &mut dyn RepoSnapshot, skill_name: &str, folder_n
 
     let wanted = skill_name.to_lowercase();
     let folder = folder_name.to_lowercase();
+    let rank = |dir: &String| (dir.split('/').any(|segment| segment.starts_with('.')), dir.matches('/').count());
     let by_name = candidates
         .iter()
-        .find(|(_, name)| name.as_deref().map(str::to_lowercase).as_deref() == Some(wanted.as_str()));
+        .filter(|(_, name)| name.as_deref().map(str::to_lowercase).as_deref() == Some(wanted.as_str()))
+        .min_by_key(|(dir, _)| rank(dir));
     let by_folder = candidates
         .iter()
-        .find(|(dir, _)| dir.rsplit('/').next().map(str::to_lowercase).as_deref() == Some(folder.as_str()));
+        .filter(|(dir, _)| dir.rsplit('/').next().map(str::to_lowercase).as_deref() == Some(folder.as_str()))
+        .min_by_key(|(dir, _)| rank(dir));
     let only = (candidates.len() == 1).then(|| &candidates[0]);
     by_name
         .or(by_folder)
@@ -1930,6 +2025,15 @@ mod tests {
 
         let single = build_zip(&[("repo-abc/SKILL.md", b"---\nname: whatever\n---\n")]);
         assert_eq!(find_skill_subdir(&mut ZipSnapshot::new(&single).unwrap(), "agent-reach", "agent-reach").unwrap(), "");
+
+        // Another tool's version and an old copy also match; the visible, shallowest one wins.
+        let several = build_zip(&[
+            ("repo-abc/.claude/skills/pdf/SKILL.md", b"---\nname: pdf\n---\n"),
+            ("repo-abc/archive/v1/pdf/SKILL.md", b"---\nname: pdf\n---\n"),
+            ("repo-abc/skills/pdf/SKILL.md", b"---\nname: pdf\n---\n"),
+        ]);
+        assert_eq!(find_skill_subdir(&mut ZipSnapshot::new(&several).unwrap(), "pdf", "x").unwrap(), "skills/pdf");
+        assert_eq!(find_skill_subdir(&mut ZipSnapshot::new(&several).unwrap(), "x", "pdf").unwrap(), "skills/pdf");
     }
 
     #[test]
@@ -2542,6 +2646,39 @@ See https://github.com/babel/babel
             let latest = latest_commit(&agent, "anthropics", "skills", &source.git_ref, &source.subdir).unwrap();
             assert_eq!(source.synced_commit, latest);
         }
+        let _ = fs::remove_dir_all(data_root);
+    }
+
+    // skills.sh names `vercel-react-best-practices`; its folder is
+    // `skills/react-best-practices`.
+    #[test]
+    #[ignore = "hits the live GitHub API"]
+    fn live_imports_skills_by_name() {
+        let data_root = unique_temp_dir("live-named");
+        let named = |owner: &str, repo: &str, name: &str| NamedSkill {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            name: name.to_string(),
+            folder: name.to_string(),
+        };
+        let result = import_named_skills_with_root(
+            vec![
+                named("anthropics", "skills", "pdf"),
+                named("vercel-labs", "agent-skills", "vercel-react-best-practices"),
+                named("anthropics", "skills", "no-such-skill-xyz"),
+            ],
+            &data_root,
+        )
+        .unwrap();
+        assert_eq!(result.imported.len(), 2, "{:?}", result.failed);
+        assert_eq!(result.failed.len(), 1);
+        let agent = build_agent().unwrap();
+        for imported in &result.imported {
+            let source = read_source_file(Path::new(&imported.library_path)).unwrap();
+            let latest = latest_commit(&agent, &source.owner, &source.repo, &source.git_ref, &source.subdir).unwrap();
+            assert_eq!(source.synced_commit, latest, "an update check finds nothing new");
+        }
+        assert_eq!(result.imported[0].subdir, "skills/pdf");
         let _ = fs::remove_dir_all(data_root);
     }
 

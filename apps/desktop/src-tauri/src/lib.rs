@@ -7,6 +7,7 @@ mod compat;
 mod fs_ops;
 mod github;
 mod library;
+mod market;
 mod metadata;
 mod pack;
 mod programs;
@@ -157,6 +158,31 @@ async fn link_github_series(url: String) -> Result<LinkSeriesResult, String> {
 #[tauri::command]
 async fn import_github_skills(urls: Vec<String>) -> Result<BatchImportResult, String> {
     run_write(move || import_github_skills_impl(urls)).await
+}
+
+#[tauri::command]
+async fn market_leaderboard(board: String) -> Result<Vec<market::MarketSkill>, String> {
+    run_blocking(move || market::leaderboard(board)).await
+}
+
+#[tauri::command]
+async fn market_search(query: String) -> Result<Vec<market::MarketSkill>, String> {
+    run_blocking(move || market::search(query)).await
+}
+
+#[tauri::command]
+async fn market_preview(source: String, skill_id: String) -> Result<market::MarketPreview, String> {
+    run_blocking(move || market::preview(source, skill_id)).await
+}
+
+#[tauri::command]
+async fn market_audits(source: String, skill_id: String) -> Result<Vec<market::MarketAudit>, String> {
+    run_blocking(move || market::audits(source, skill_id)).await
+}
+
+#[tauri::command]
+async fn import_market_skills(items: Vec<market::MarketItem>) -> Result<BatchImportResult, String> {
+    run_write(move || market::import(items)).await
 }
 
 #[tauri::command]
@@ -316,6 +342,11 @@ pub fn run() {
             find_skill_sources,
             read_skill_markdown,
             import_github_skills,
+            market_leaderboard,
+            market_search,
+            market_preview,
+            market_audits,
+            import_market_skills,
             github_account,
             connect_github_token,
             connect_github_cli,
