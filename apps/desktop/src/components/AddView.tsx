@@ -1,10 +1,10 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { AlertTriangle, Package, Plus } from "lucide-react";
 import type { TFunction } from "../i18n/useLocale";
 import { api, errorText, type GithubAccount, type GithubCatalog, type MarketItem, type MarketSkill } from "../lib/api";
 import { folderName, tools, type SkillRecord, type ToolId } from "../lib/skills";
-import { isRisky, MarketPicker } from "./MarketPicker";
+import { MarketPicker, scanVerdict } from "./MarketPicker";
 import { MyGithubPicker } from "./MyGithubPicker";
 import { Chip } from "./ui";
 
@@ -43,6 +43,15 @@ export function AddView(props: Props) {
   const [marketPicked, setMarketPicked] = useState<Map<string, MarketSkill>>(new Map());
   const [checkingRisk, setCheckingRisk] = useState(false);
   const [riskQuestion, setRiskQuestion] = useState<RiskQuestion | null>(null);
+  // Bumped whenever the picks or the source change or the page closes, so a
+  // scan check that finishes afterwards neither asks nor adds anything.
+  const pickRound = useRef(0);
+  useEffect(
+    () => () => {
+      pickRound.current += 1;
+    },
+    [],
+  );
   const [folder, setFolder] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
   const [candidates, setCandidates] = useState<SkillRecord[]>([]);
@@ -157,17 +166,18 @@ export function AddView(props: Props) {
   async function submitMarket(confirmed: boolean) {
     const skills = [...marketPicked.values()];
     if (!confirmed) {
+      const round = pickRound.current;
       setCheckingRisk(true);
       const verdicts = await Promise.all(
         skills.map((skill) =>
-          api.marketAudits(skill.source, skill.skillId).then(
-            (audits) => (isRisky(audits) ? "risky" : "ok"),
-            () => "unknown",
-          ),
+          api.marketAudits(skill.source, skill.skillId).then(scanVerdict, () => "unknown" as const),
         ),
       );
       setCheckingRisk(false);
-      const named = (verdict: string) => skills.filter((_, index) => verdicts[index] === verdict).map((skill) => skill.name);
+      if (round !== pickRound.current) {
+        return;
+      }
+      const named =(verdict: string) => skills.filter((_, index) => verdicts[index] === verdict).map((skill) => skill.name);
       const question = { risky: named("risky"), unknown: named("unknown") };
       if (question.risky.length > 0 || question.unknown.length > 0) {
         setRiskQuestion(question);
@@ -221,6 +231,7 @@ export function AddView(props: Props) {
                 onClick={() => {
                   setSource(item.id);
                   setRiskQuestion(null);
+                  pickRound.current += 1;
                   // The first visit reads the account's repositories once.
                   if (item.id === "mine" && !props.catalog && !props.catalogLoading && props.account?.login) {
                     props.onRefreshCatalog();
@@ -243,6 +254,7 @@ export function AddView(props: Props) {
               onSelectedChange={(next) => {
                 setMarketPicked(next);
                 setRiskQuestion(null);
+                pickRound.current += 1;
               }}
               onOpenUrl={props.onOpenUrl}
             />

@@ -593,7 +593,8 @@ fn import_named_skills_with_root(skills: Vec<NamedSkill>, data_root: &Path) -> R
             };
             let (head, zip_bytes) = archives.fetch(&agent, &parsed.owner, &parsed.repo, &git_ref)?;
             let subdir = locate_skill(&agent, &parsed.owner, &parsed.repo, head, zip_bytes, &skill.name, &skill.folder)?;
-            let path_commit = latest_commit(&agent, &parsed.owner, &parsed.repo, &git_ref, &subdir)
+            // From the downloaded commit, so a push since then still shows as an update.
+            let path_commit = latest_commit(&agent, &parsed.owner, &parsed.repo, head, &subdir)
                 .map_err(|error| error.message())?;
             let mut snapshot = open_snapshot(&agent, &parsed.owner, &parsed.repo, head, zip_bytes, &subdir)?;
             let located = GithubRef { ref_name: Some(git_ref.clone()), subdir: subdir.clone(), ..parsed };
@@ -603,7 +604,7 @@ fn import_named_skills_with_root(skills: Vec<NamedSkill>, data_root: &Path) -> R
             Ok(imported) => result.imported.push(imported),
             Err(error) => result.failed.push(FailedImport {
                 url: format!("https://github.com/{}/{}", skill.owner, skill.repo),
-                error,
+                error: format!("{}: {error}", skill.name),
             }),
         }
     }
@@ -611,7 +612,8 @@ fn import_named_skills_with_root(skills: Vec<NamedSkill>, data_root: &Path) -> R
 }
 
 /// The folder of the skill `name` at `commit`: looked up in the archive, else
-/// in the full file list (archives leave out export-ignored folders).
+/// in the full file list (archives leave out export-ignored folders). The name
+/// or the folder must match; a lone other skill is never taken for it.
 fn locate_skill(
     agent: &ureq::Agent,
     owner: &str,
@@ -621,14 +623,14 @@ fn locate_skill(
     name: &str,
     folder: &str,
 ) -> Result<String, String> {
-    let error = match find_skill_subdir(&mut ZipSnapshot::new(zip_bytes)?, name, folder) {
+    let error = match find_skill_subdir(&mut ZipSnapshot::new(zip_bytes)?, name, folder, false) {
         Ok(subdir) => return Ok(subdir),
         Err(error) => error,
     };
     let Ok(mut tree) = tree_snapshot(agent, owner, repo, commit, zip_bytes) else {
         return Err(error);
     };
-    find_skill_subdir(&mut tree, name, folder)
+    find_skill_subdir(&mut tree, name, folder, false)
 }
 
 /// Find the ref, subdir and latest commit for a parsed URL. For `/tree/a/b/c`
@@ -1519,11 +1521,16 @@ fn skill_md_name(contents: &str) -> Option<String> {
 }
 
 /// Find the folder (relative to the repository root) that holds the skill:
-/// a SKILL.md whose `name` matches, else a folder with the same name, else the
-/// only SKILL.md in the repository. When several match (another tool's version
-/// under `.claude/skills/…`, a copy deeper down), the shallowest folder outside
-/// hidden folders wins.
-fn find_skill_subdir(snapshot: &mut dyn RepoSnapshot, skill_name: &str, folder_name: &str) -> Result<String, String> {
+/// a SKILL.md whose `name` matches, else a folder with the same name, else
+/// (with `or_sole`) the only SKILL.md in the repository. When several match
+/// (another tool's version under `.claude/skills/…`, a copy deeper down), the
+/// shallowest folder outside hidden folders wins.
+fn find_skill_subdir(
+    snapshot: &mut dyn RepoSnapshot,
+    skill_name: &str,
+    folder_name: &str,
+    or_sole: bool,
+) -> Result<String, String> {
     let dirs: Vec<String> = snapshot
         .files()
         .iter()
@@ -1551,7 +1558,7 @@ fn find_skill_subdir(snapshot: &mut dyn RepoSnapshot, skill_name: &str, folder_n
         .iter()
         .filter(|(dir, _)| dir.rsplit('/').next().map(str::to_lowercase).as_deref() == Some(folder.as_str()))
         .min_by_key(|(dir, _)| rank(dir));
-    let only = (candidates.len() == 1).then(|| &candidates[0]);
+    let only = (or_sole && candidates.len() == 1).then(|| &candidates[0]);
     by_name
         .or(by_folder)
         .or(only)
@@ -1590,14 +1597,14 @@ fn update_from_detected_source(
             .ok()
             .and_then(|contents| skill_md_name(&contents))
             .unwrap_or_else(|| folder_name.clone());
-        subdir = match find_skill_subdir(snapshot.as_mut(), &skill_name, &folder_name) {
+        subdir = match find_skill_subdir(snapshot.as_mut(), &skill_name, &folder_name, true) {
             Ok(found) => found,
             // The skill may sit in a folder the archive leaves out.
             Err(error) => {
                 let Ok(mut tree) = tree_snapshot(&agent, &parsed.owner, &parsed.repo, &commit, &zip_bytes) else {
                     return Err(error);
                 };
-                let found = find_skill_subdir(&mut tree, &skill_name, &folder_name)?;
+                let found = find_skill_subdir(&mut tree, &skill_name, &folder_name, true)?;
                 snapshot = Box::new(tree);
                 found
             }
@@ -2019,12 +2026,15 @@ mod tests {
             ("repo-abc/skills/agent-reach/SKILL.md", b"---\nname: agent-reach\n---\n"),
             ("repo-abc/skills/other/SKILL.md", b"---\nname: other\n---\n"),
         ]);
-        assert_eq!(find_skill_subdir(&mut ZipSnapshot::new(&zip).unwrap(), "agent-reach", "x").unwrap(), "skills/agent-reach");
-        assert_eq!(find_skill_subdir(&mut ZipSnapshot::new(&zip).unwrap(), "unknown", "other").unwrap(), "skills/other");
-        assert!(find_skill_subdir(&mut ZipSnapshot::new(&zip).unwrap(), "unknown", "missing").is_err());
+        assert_eq!(find_skill_subdir(&mut ZipSnapshot::new(&zip).unwrap(), "agent-reach", "x", true).unwrap(), "skills/agent-reach");
+        assert_eq!(find_skill_subdir(&mut ZipSnapshot::new(&zip).unwrap(), "unknown", "other", true).unwrap(), "skills/other");
+        assert!(find_skill_subdir(&mut ZipSnapshot::new(&zip).unwrap(), "unknown", "missing", true).is_err());
 
+        // The lone skill stands in for a missing one only when asked to.
         let single = build_zip(&[("repo-abc/SKILL.md", b"---\nname: whatever\n---\n")]);
-        assert_eq!(find_skill_subdir(&mut ZipSnapshot::new(&single).unwrap(), "agent-reach", "agent-reach").unwrap(), "");
+        assert_eq!(find_skill_subdir(&mut ZipSnapshot::new(&single).unwrap(), "agent-reach", "agent-reach", true).unwrap(), "");
+        assert!(find_skill_subdir(&mut ZipSnapshot::new(&single).unwrap(), "agent-reach", "agent-reach", false).is_err());
+        assert_eq!(find_skill_subdir(&mut ZipSnapshot::new(&single).unwrap(), "whatever", "x", false).unwrap(), "");
 
         // Another tool's version and an old copy also match; the visible, shallowest one wins.
         let several = build_zip(&[
@@ -2032,8 +2042,8 @@ mod tests {
             ("repo-abc/archive/v1/pdf/SKILL.md", b"---\nname: pdf\n---\n"),
             ("repo-abc/skills/pdf/SKILL.md", b"---\nname: pdf\n---\n"),
         ]);
-        assert_eq!(find_skill_subdir(&mut ZipSnapshot::new(&several).unwrap(), "pdf", "x").unwrap(), "skills/pdf");
-        assert_eq!(find_skill_subdir(&mut ZipSnapshot::new(&several).unwrap(), "x", "pdf").unwrap(), "skills/pdf");
+        assert_eq!(find_skill_subdir(&mut ZipSnapshot::new(&several).unwrap(), "pdf", "x", false).unwrap(), "skills/pdf");
+        assert_eq!(find_skill_subdir(&mut ZipSnapshot::new(&several).unwrap(), "x", "pdf", false).unwrap(), "skills/pdf");
     }
 
     #[test]

@@ -33,11 +33,30 @@ export function libraryState(skill: MarketSkill, library: SkillRecord[]): "in-li
   return fromHere ? "in-library" : "name-taken";
 }
 
-/** A scanner failed the skill or rated it high or critical risk. */
-export function isRisky(audits: MarketAudit[]): boolean {
-  return audits.some(
-    (audit) => audit.status === "fail" || audit.riskLevel === "HIGH" || audit.riskLevel === "CRITICAL",
+/** Another picked skill shares this one's name: only one of them can be added. */
+function namePicked(skill: MarketSkill, selected: Map<string, MarketSkill>): boolean {
+  const names = new Set([skill.name.toLowerCase(), skill.skillId.toLowerCase()]);
+  return [...selected.values()].some(
+    (other) =>
+      other.id !== skill.id && (names.has(other.name.toLowerCase()) || names.has(other.skillId.toLowerCase())),
   );
+}
+
+type RowState = ReturnType<typeof libraryState> | "name-picked";
+
+/**
+ * Whether the scans clear a skill: "risky" when a scanner failed it or rated
+ * it high or critical risk, "unknown" when there are no scans or one gave no
+ * clear pass or warning, else "ok".
+ */
+export function scanVerdict(audits: MarketAudit[]): "risky" | "unknown" | "ok" {
+  if (audits.some((audit) => audit.status === "fail" || audit.riskLevel === "HIGH" || audit.riskLevel === "CRITICAL")) {
+    return "risky";
+  }
+  if (audits.length === 0 || audits.some((audit) => audit.status !== "pass" && audit.status !== "warn")) {
+    return "unknown";
+  }
+  return "ok";
 }
 
 /** The backend's `market:` error codes in the user's language. */
@@ -207,7 +226,7 @@ export function MarketPicker({ t, locale, library, selected, onSelectedChange, o
               key={skill.id}
               t={t}
               skill={skill}
-              state={libraryState(skill, library)}
+              state={libraryState(skill, library) ?? (namePicked(skill, selected) ? "name-picked" : null)}
               installs={installsLabel(skill.installs)}
               chosen={selected.has(skill.id)}
               open={open === skill.id}
@@ -235,7 +254,7 @@ function MarketRow({
 }: {
   t: TFunction;
   skill: MarketSkill;
-  state: ReturnType<typeof libraryState>;
+  state: RowState;
   installs: string;
   chosen: boolean;
   open: boolean;
@@ -269,6 +288,11 @@ function MarketRow({
               {state === "name-taken" ? (
                 <span className="tag warning" title={t("market.nameTakenHint")}>
                   {t("market.nameTaken")}
+                </span>
+              ) : null}
+              {state === "name-picked" ? (
+                <span className="tag warning" title={t("market.namePickedHint")}>
+                  {t("market.namePicked")}
                 </span>
               ) : null}
             </span>
@@ -334,10 +358,10 @@ function MarketDetails({
         {audits !== null && audits.length === 0 ? <p className="field-hint">{t("market.auditsNone")}</p> : null}
         {audits !== null && audits.length > 0 ? (
           <ul className="market-audits">
-            {audits.map((audit) => (
-              <li key={audit.provider}>
+            {audits.map((audit, index) => (
+              <li key={index}>
                 <span className="market-audit-head">
-                  <strong>{audit.provider}</strong>
+                  <strong>{audit.provider || t("market.audit.unknown")}</strong>
                   <AuditStatus t={t} audit={audit} />
                 </span>
                 {audit.summary ? <span className="muted small">{audit.summary}</span> : null}
@@ -412,7 +436,7 @@ function AuditStatus({ t, audit }: { t: TFunction; audit: MarketAudit }) {
         ? t("market.audit.fail")
         : audit.status === "warn"
           ? t("market.audit.warn")
-          : audit.status;
+          : t("market.audit.unknown");
   const riskLabel: Record<string, string> = {
     LOW: t("market.risk.low"),
     MEDIUM: t("market.risk.medium"),

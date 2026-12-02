@@ -1374,12 +1374,40 @@ describe("App", () => {
     await waitFor(() => expect(screen.getByText("Added 1 skills.")).toBeInTheDocument());
   });
 
+  it("lets only one of two same-named marketplace skills be picked", async () => {
+    mockBackend({
+      market_leaderboard: () => [marketSkill("anthropics/skills", "pdf", 10), marketSkill("openai/skills", "pdf", 5)],
+    });
+    await renderApp();
+
+    fireEvent.click(screen.getByRole("button", { name: "Add skill" }));
+    await screen.findByText("openai/skills");
+    const [first, second] = screen.getAllByRole("checkbox", { name: "Select pdf" });
+    fireEvent.click(first);
+    expect(second).toBeDisabled();
+    expect(screen.getByText("Same name selected")).toBeInTheDocument();
+    fireEvent.click(first);
+    expect(second).toBeEnabled();
+    expect(screen.queryByText("Same name selected")).not.toBeInTheDocument();
+  });
+
   it("asks before adding a marketplace skill a scanner failed or that can't be checked", async () => {
     mockBackend({
-      market_leaderboard: () => [marketSkill("bad/actor", "stealer", 10), marketSkill("quiet/repo", "unknown", 5)],
+      market_leaderboard: () => [
+        marketSkill("bad/actor", "stealer", 10),
+        marketSkill("quiet/repo", "unknown", 5),
+        marketSkill("new/repo", "fresh", 3),
+        marketSkill("odd/repo", "pending", 2),
+      ],
       market_audits: (args) => {
         if (args?.skillId === "unknown") {
           throw new Error("market:offline timed out");
+        }
+        if (args?.skillId === "fresh") {
+          return [];
+        }
+        if (args?.skillId === "pending") {
+          return [{ provider: "", status: "queued", summary: "", riskLevel: null, auditedAt: null }];
         }
         return [{ provider: "Socket", status: "fail", summary: "Malware", riskLevel: "CRITICAL", auditedAt: null }];
       },
@@ -1388,22 +1416,71 @@ describe("App", () => {
     await renderApp();
 
     fireEvent.click(screen.getByRole("button", { name: "Add skill" }));
-    fireEvent.click(await screen.findByRole("checkbox", { name: "Select stealer" }));
-    fireEvent.click(screen.getByRole("checkbox", { name: "Select unknown" }));
-    fireEvent.click(screen.getByRole("button", { name: "Add 2 skills" }));
+    for (const name of ["stealer", "unknown", "fresh", "pending"]) {
+      fireEvent.click(await screen.findByRole("checkbox", { name: `Select ${name}` }));
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Add 4 skills" }));
 
+    // Not yet scanned, or no clear verdict, counts as unknown too.
     expect(
       await screen.findByText(
-        "A security scan failed stealer or rated it high risk. Scan results for unknown can't be read, so its safety is unknown. Add anyway?",
+        "A security scan failed stealer or rated it high risk. There are no usable scan results for unknown, fresh, pending, so its safety is unknown. Add anyway?",
       ),
     ).toBeInTheDocument();
     expect(calls("import_market_skills")).toEqual([]);
 
     fireEvent.click(screen.getByRole("button", { name: "Go back" }));
     expect(calls("import_market_skills")).toEqual([]);
-    fireEvent.click(screen.getByRole("button", { name: "Add 2 skills" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add 4 skills" }));
     fireEvent.click(await screen.findByRole("button", { name: "Add anyway" }));
     await waitFor(() => expect(calls("import_market_skills")).toHaveLength(1));
+  });
+
+  it("adds nothing when the add page is closed while scans are checked", async () => {
+    let finish: (audits: unknown) => void = () => {};
+    mockBackend({
+      market_leaderboard: () => [marketSkill("good/repo", "helper", 5)],
+      market_audits: () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    });
+    await renderApp();
+
+    fireEvent.click(screen.getByRole("button", { name: "Add skill" }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Select helper" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add 1 skills" }));
+    await waitFor(() => expect(calls("market_audits")).toHaveLength(1));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    finish([{ provider: "Socket", status: "pass", summary: "", riskLevel: null, auditedAt: null }]);
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "Add skill" })).toBeInTheDocument());
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(calls("import_market_skills")).toEqual([]);
+  });
+
+  it("drops a scan check when the picks change while it runs", async () => {
+    let finish: (audits: unknown) => void = () => {};
+    mockBackend({
+      market_leaderboard: () => [marketSkill("bad/actor", "stealer", 10), marketSkill("other/repo", "helper", 5)],
+      market_audits: () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    });
+    await renderApp();
+
+    fireEvent.click(screen.getByRole("button", { name: "Add skill" }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Select stealer" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add 1 skills" }));
+    await waitFor(() => expect(calls("market_audits")).toHaveLength(1));
+    // Picked after the check started: it must not ride along on "Add anyway".
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select helper" }));
+    finish([{ provider: "Socket", status: "fail", summary: "Malware", riskLevel: "CRITICAL", auditedAt: null }]);
+
+    expect(await screen.findByRole("button", { name: "Add 2 skills" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Add anyway" })).not.toBeInTheDocument();
+    expect(calls("import_market_skills")).toEqual([]);
   });
 
   it("searches skills.sh and explains empty results and errors", async () => {

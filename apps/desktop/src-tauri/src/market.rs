@@ -127,7 +127,7 @@ pub fn preview(source: String, skill_id: String) -> Result<MarketPreview, String
     Ok(parse_preview(&json))
 }
 
-/// The scanners' verdicts; empty when skills.sh has none for the skill.
+/// The scanners' verdicts; empty when skills.sh has none for the skill (yet).
 pub fn audits(source: String, skill_id: String) -> Result<Vec<MarketAudit>, String> {
     let url = format!("{BASE}/api/v1/skills/audit/{}", skill_path(&source, &skill_id)?);
     let Some(body) = get(&url)? else {
@@ -278,6 +278,8 @@ fn parse_preview(json: &serde_json::Value) -> MarketPreview {
     MarketPreview { skill_md, files }
 }
 
+/// Every verdict is kept, even one missing its scanner or status: an
+/// unreadable verdict must not look like no verdict.
 fn parse_audits(json: &serde_json::Value) -> Vec<MarketAudit> {
     let text = |value: &serde_json::Value, key: &str| value.get(key).and_then(|text| text.as_str()).map(str::to_string);
     json.get("audits")
@@ -285,14 +287,13 @@ fn parse_audits(json: &serde_json::Value) -> Vec<MarketAudit> {
         .map(Vec::as_slice)
         .unwrap_or(&[])
         .iter()
-        .filter_map(|audit| {
-            Some(MarketAudit {
-                provider: text(audit, "provider")?,
-                status: text(audit, "status")?.to_lowercase(),
-                summary: text(audit, "summary").unwrap_or_default(),
-                risk_level: text(audit, "riskLevel").map(|level| level.to_uppercase()),
-                audited_at: text(audit, "auditedAt"),
-            })
+        .filter(|audit| audit.is_object())
+        .map(|audit| MarketAudit {
+            provider: text(audit, "provider").unwrap_or_default(),
+            status: text(audit, "status").unwrap_or_default().to_lowercase(),
+            summary: text(audit, "summary").unwrap_or_default(),
+            risk_level: text(audit, "riskLevel").map(|level| level.to_uppercase()),
+            audited_at: text(audit, "auditedAt"),
         })
         .collect()
 }
@@ -452,13 +453,17 @@ mod tests {
                 {"provider":"Gen Agent Trust Hub","status":"pass","summary":"Fine.","auditedAt":"2026-09-15T08:00:05.922Z","riskLevel":"SAFE"},
                 {"provider":"Snyk","status":"WARN","summary":"Risk: MEDIUM · 1 issue","riskLevel":"medium"},
                 {"provider":"Socket","status":"pass","summary":"No alerts"},
-                {"status":"fail"}
+                {"status":"fail"},
+                {"provider":"Pending scanner"},
+                "not an audit"
             ]
         }));
-        assert_eq!(audits.len(), 3, "an audit without a provider is dropped");
+        assert_eq!(audits.len(), 5, "verdicts missing a scanner or status are kept");
         assert_eq!(audits[1].status, "warn");
         assert_eq!(audits[1].risk_level.as_deref(), Some("MEDIUM"));
         assert_eq!(audits[2].risk_level, None);
+        assert_eq!((audits[3].provider.as_str(), audits[3].status.as_str()), ("", "fail"));
+        assert_eq!(audits[4].status, "");
         assert!(parse_audits(&json!({})).is_empty());
     }
 
