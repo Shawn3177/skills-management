@@ -3,6 +3,7 @@ import {
   FolderGit2,
   FolderOpen,
   FolderPlus,
+  Layers,
   Link2,
   ListPlus,
   Pencil,
@@ -13,7 +14,7 @@ import {
 } from "lucide-react";
 import { useState, type FormEvent, type ReactNode } from "react";
 import type { TFunction } from "../i18n/useLocale";
-import type { SkillUpdateStatus } from "../lib/api";
+import type { SkillSet, SkillUpdateStatus } from "../lib/api";
 import {
   allTools,
   enabledCount,
@@ -21,11 +22,13 @@ import {
   githubSource,
   groupBySeries,
   groupManagedByCodex,
+  groupToolState,
   hasConflictIn,
   isEnabledIn,
   isManagedByCodex,
   originKind,
   originKinds,
+  setMembers,
   tildePath,
   tools,
   type SkillOriginKind,
@@ -70,6 +73,14 @@ type Props = {
   onAddAllToLibrary: (skills: SkillRecord[]) => void;
   /** The user's home folder, to show paths as `~/…`. */
   home: string | null;
+  sets: SkillSet[];
+  /**
+   * Turn a group's skills on or off in a tool together. `key` names the group
+   * in `busyKey` (`group:<key>:<tool>`); `skills` are the members on screen.
+   */
+  onToggleGroup: (key: string, skills: SkillRecord[], toolId: ToolId, enable: boolean) => void;
+  onNewSet: () => void;
+  onEditSet: (set: SkillSet) => void;
 };
 
 export function MainView(props: Props) {
@@ -148,7 +159,7 @@ export function MainView(props: Props) {
     series: SkillSeries,
     scope: string,
     card: (skill: SkillRecord) => ReactNode,
-    action: ReactNode = null,
+    extra: { action?: ReactNode; icon?: ReactNode; toggles?: ReactNode } = {},
   ) {
     const key = `${scope}:${series.key}`;
     return (
@@ -162,12 +173,36 @@ export function MainView(props: Props) {
         canToggle={!searching}
         onToggle={() => toggleSeries(key)}
         onOpenUrl={props.onOpenUrl}
-        action={action}
+        icon={extra.icon ?? <FolderGit2 size={17} strokeWidth={1.9} />}
+        action={extra.action ?? null}
+        toggles={extra.toggles ?? null}
       >
         {series.skills.map(card)}
       </SeriesGroup>
     );
   }
+
+  /** One-click switches for a whole group; only library skills can be switched. */
+  const groupToggles = (key: string, name: string, skills: SkillRecord[]) => (
+    <GroupToggles
+      t={t}
+      tab={tab}
+      groupKey={key}
+      name={name}
+      skills={skills}
+      busyKey={props.busyKey}
+      onToggle={props.onToggleGroup}
+    />
+  );
+
+  // Sets list library skills, so they show with the library (not under a
+  // source filter); while searching, only sets with a match.
+  const setGroups =
+    filter === "all"
+      ? props.sets
+          .map((set) => ({ set, members: setMembers(set, visibleLibrary) }))
+          .filter(({ members }) => !searching || members.length > 0)
+      : [];
 
   const libraryCard = (skill: SkillRecord) => <SkillCard key={skill.id} {...props} skill={skill} />;
   const localCard = (skill: SkillRecord) => <LocalCard key={skill.id} {...props} skill={skill} />;
@@ -178,6 +213,10 @@ export function MainView(props: Props) {
     <div className="main-view">
       <div className="toolbar-row">
         <span className="summary">{summary}</span>
+        <button type="button" className="button ghost small" onClick={props.onNewSet}>
+          <Layers size={14} strokeWidth={2} aria-hidden="true" />
+          {t("sets.new")}
+        </button>
         <button
           type="button"
           className={`button ghost small link-toggle ${linking ? "active" : ""}`}
@@ -249,8 +288,53 @@ export function MainView(props: Props) {
       ) : null}
 
       <section className="card-list" aria-label={t("nav.skills")}>
+        {setGroups.length > 0 ? (
+          <div className="divider-label">
+            <span role="heading" aria-level={3}>
+              {t("sets.section")}
+            </span>
+          </div>
+        ) : null}
+        {setGroups.map(({ set, members }) =>
+          renderSeries(
+            {
+              key: set.id,
+              repository: set.name,
+              url: "",
+              skills: members,
+              linked: false,
+              detail: members.length === 0 ? t("sets.empty") : undefined,
+            },
+            "set",
+            libraryCard,
+            {
+              icon: <Layers size={17} strokeWidth={1.9} />,
+              action: (
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label={t("sets.edit", { name: set.name })}
+                  title={t("sets.edit", { name: set.name })}
+                  onClick={() => props.onEditSet(set)}
+                >
+                  <Pencil size={15} strokeWidth={1.9} aria-hidden="true" />
+                </button>
+              ),
+              toggles: groupToggles(`set:${set.id}`, set.name, members),
+            },
+          ),
+        )}
+        {setGroups.length > 0 && shownLibrary.length > 0 ? (
+          <div className="divider-label">
+            <span role="heading" aria-level={3}>
+              {t("sets.library")}
+            </span>
+          </div>
+        ) : null}
         {libraryGroups.series.map((series) =>
-          renderSeries(series, "library", libraryCard),
+          renderSeries(series, "library", libraryCard, {
+            toggles: groupToggles(`library:${series.key}`, series.repository, series.skills),
+          }),
         )}
         {libraryGroups.singles.map(libraryCard)}
         {visibleLibrary.length === 0 && scanState !== "scanning" && filter === "all" ? (
@@ -287,10 +371,8 @@ export function MainView(props: Props) {
             />
           </div>
           {localGroups.series.map((series) =>
-            renderSeries(
-              series,
-              "local",
-              localCard,
+            renderSeries(series, "local", localCard, {
+              action: (
               <span className="series-actions">
                 <PlatformBadges t={t} name={series.repository} sources={series.skills.map((skill) => skill.source)} />
                 <button
@@ -303,8 +385,9 @@ export function MainView(props: Props) {
                 >
                   <FolderPlus size={16} strokeWidth={1.9} aria-hidden="true" />
                 </button>
-              </span>,
-            ),
+              </span>
+              ),
+            }),
           )}
           {localGroups.singles.map(localCard)}
           {pluginGroups.length > 0 ? (
@@ -314,7 +397,7 @@ export function MainView(props: Props) {
               </span>
             </div>
           ) : null}
-          {pluginGroups.map((series) => renderSeries(series, "managed", managedCard, managedNote))}
+          {pluginGroups.map((series) => renderSeries(series, "managed", managedCard, { action: managedNote }))}
           {systemGroups.length > 0 ? (
             <div className="divider-label">
               <span role="heading" aria-level={3}>
@@ -322,7 +405,7 @@ export function MainView(props: Props) {
               </span>
             </div>
           ) : null}
-          {systemGroups.map((series) => renderSeries(series, "managed", managedCard, managedNote))}
+          {systemGroups.map((series) => renderSeries(series, "managed", managedCard, { action: managedNote }))}
         </section>
       ) : null}
     </div>
@@ -358,7 +441,9 @@ function SeriesGroup({
   canToggle,
   onToggle,
   onOpenUrl,
+  icon,
   action,
+  toggles,
   children,
 }: {
   id: string;
@@ -369,8 +454,11 @@ function SeriesGroup({
   canToggle: boolean;
   onToggle: () => void;
   onOpenUrl: (url: string) => void;
+  icon: ReactNode;
   /** Button on the right (e.g. add the whole series to the library). */
   action: ReactNode;
+  /** Whole-group switches, at the far right so they line up with the members' own. */
+  toggles: ReactNode;
   children: ReactNode;
 }) {
   const listId = `series-${id.replace(/[^a-zA-Z0-9-]/g, "-")}`;
@@ -390,7 +478,7 @@ function SeriesGroup({
         >
           <ChevronRight className="series-chevron" size={16} strokeWidth={2.2} aria-hidden="true" />
           <span className="series-tile" aria-hidden="true">
-            <FolderGit2 size={17} strokeWidth={1.9} />
+            {icon}
           </span>
         </button>
         <span className="card-main">
@@ -411,6 +499,7 @@ function SeriesGroup({
           <GithubButton t={t} name={series.repository} url={series.url} onOpenUrl={onOpenUrl} />
         )}
         {action}
+        {toggles}
       </div>
       {open ? (
         <div className="series-members" id={listId}>
@@ -530,6 +619,105 @@ function SourcesPanel({
         </div>
       ) : null}
     </div>
+  );
+}
+
+/**
+ * Switch a group in each tool at once. A tool where only part of the group is
+ * on shows a fill bar and `aria-pressed="mixed"`; clicking it enables the rest.
+ * In a tool's own tab: one "enable all" / "disable all" button instead.
+ */
+function GroupToggles({
+  t,
+  tab,
+  groupKey,
+  name,
+  skills,
+  busyKey,
+  onToggle,
+}: {
+  t: TFunction;
+  tab: Tab;
+  groupKey: string;
+  name: string;
+  skills: SkillRecord[];
+  busyKey: string | null;
+  onToggle: Props["onToggleGroup"];
+}) {
+  const busy = busyKey !== null;
+  const currentTool = allTools.find((tool) => tool.id === tab);
+  if (currentTool) {
+    const { enabled, total } = groupToolState(skills, currentTool.id);
+    const allOn = total > 0 && enabled === total;
+    return (
+      <span className="group-switch">
+        <span className="muted small">{t("group.state", { enabled, total })}</span>
+        <button
+          type="button"
+          className={`button ${allOn ? "quiet" : "outline"} toggle-button`}
+          aria-label={t(allOn ? "group.disableIn" : "group.enableIn", {
+            group: name,
+            count: allOn ? enabled : total - enabled,
+            tool: currentTool.name,
+          })}
+          disabled={busy || total === 0}
+          onClick={() => onToggle(groupKey, skills, currentTool.id, !allOn)}
+        >
+          {busyKey === `group:${groupKey}:${currentTool.id}` ? (
+            <RefreshCw className="spin" size={14} strokeWidth={2} aria-hidden="true" />
+          ) : null}
+          {t(allOn ? "group.disableAll" : "group.enableAll")}
+        </button>
+      </span>
+    );
+  }
+  return (
+    <span className="tool-pills" role="group" aria-label={t("group.locations", { group: name })}>
+      {tools.map((tool) => {
+        const { enabled, total } = groupToolState(skills, tool.id);
+        const allOn = total > 0 && enabled === total;
+        const partial = enabled > 0 && !allOn;
+        // Say what a click does, and that skills left out of the count exist.
+        const excluded = skills.length - total;
+        const title =
+          total === 0
+            ? `${tool.name} · ${t("group.nothing")}`
+            : [
+                t("series.enabledIn", { tool: tool.name, count: enabled, total }),
+                excluded > 0 ? t("group.excluded", { count: excluded }) : null,
+                allOn ? t("group.clickDisable") : t("group.clickEnable", { count: total - enabled }),
+              ]
+                .filter(Boolean)
+                .join(" · ");
+        return (
+          <button
+            type="button"
+            key={tool.id}
+            className={`tool-pill icon ${enabled > 0 ? "on" : ""}`}
+            title={title}
+            aria-pressed={allOn ? true : partial ? "mixed" : false}
+            aria-label={t(allOn ? "group.disableIn" : "group.enableIn", {
+              group: name,
+              count: allOn ? enabled : total - enabled,
+              tool: tool.name,
+            })}
+            disabled={busy || total === 0}
+            onClick={() => onToggle(groupKey, skills, tool.id, !allOn)}
+          >
+            {busyKey === `group:${groupKey}:${tool.id}` ? (
+              <RefreshCw className="spin" size={15} strokeWidth={2} aria-hidden="true" />
+            ) : (
+              <ToolLogo id={tool.id} dim={enabled === 0} />
+            )}
+            {partial ? (
+              <span className="group-fill" aria-hidden="true">
+                <span style={{ width: `${Math.round((enabled / total) * 100)}%` }} />
+              </span>
+            ) : null}
+          </button>
+        );
+      })}
+    </span>
   );
 }
 

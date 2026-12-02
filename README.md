@@ -81,6 +81,7 @@ On Windows, `build.rs` embeds `src-tauri/windows-app-manifest.xml` (Common Contr
 - GitHub import and update checks use the unauthenticated API (60 requests/hour). Set `SKILLS_MANAGE_GITHUB_TOKEN` (or `GITHUB_TOKEN` / `GH_TOKEN`) to raise the limit; the token is only sent to `api.github.com`.
 - Add > Marketplace reads leaderboards, search results, previews and security scans from `https://www.skills.sh` without signing in. Adding a skill from it still downloads from GitHub, so it counts toward the GitHub limit above.
 - `SKILLS_MANAGE_DATA_ROOT` overrides the data root (default `%USERPROFILE%\.skills-manage`).
+- Skill sets are kept in `<data root>\skill-sets.json` (each set's name and the library folder names of its skills). They are not part of `.skillpack` exports.
 - Disabled target copies and replaced library versions move to `<data root>\trash`. Settings shows the trash size and can permanently clear items older than 30 days after an explicit confirmation.
 
 ## Local Reference Files

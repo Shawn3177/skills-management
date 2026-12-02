@@ -9,6 +9,7 @@ import { DetailView } from "./components/DetailView";
 import { EditView, type EditChanges } from "./components/EditView";
 import { GithubView } from "./components/GithubView";
 import { MainView, type ScanState, type Tab } from "./components/MainView";
+import { SetEditView } from "./components/SetEditView";
 import { SettingsView } from "./components/SettingsView";
 import { programKey, SyncView, type BulkProgress } from "./components/SyncView";
 import { ToolSwitcher } from "./components/ToolSwitcher";
@@ -27,12 +28,15 @@ import {
   type GithubCatalog,
   type ProgramUpdate,
   type SetProgramUpdateResult,
+  type SkillSet,
   type SkillUpdateStatus,
 } from "./lib/api";
 import {
   filterSkills,
   folderName,
   githubSource,
+  hasConflictIn,
+  isEnabledIn,
   partitionSkills,
   showInstalledTools,
   tools,
@@ -47,7 +51,9 @@ type View =
   | { name: "add" }
   | { name: "sync" }
   | { name: "github" }
-  | { name: "settings" };
+  | { name: "settings" }
+  /** Create (`id` null) or edit a skill set. */
+  | { name: "set"; id: string | null };
 
 function App() {
   const { locale, setLocale, t } = useLocale();
@@ -64,6 +70,7 @@ function App() {
   const [checking, setChecking] = useState(false);
   const [updatingPath, setUpdatingPath] = useState<string | null>(null);
   const [programs, setPrograms] = useState<ProgramUpdate[]>([]);
+  const [sets, setSets] = useState<SkillSet[]>([]);
   const [bulk, setBulk] = useState<BulkProgress | null>(null);
   const [appStatus, setAppStatus] = useState<AppStatus | null>(null);
   const [appUpdate, setAppUpdate] = useState<"idle" | "checking" | "installing">("idle");
@@ -115,6 +122,16 @@ function App() {
     } catch (error) {
       if (!isBridgeUnavailable(error)) {
         console.error("list_program_updates failed", error);
+      }
+    }
+  }
+
+  async function loadSets() {
+    try {
+      setSets(await api.listSkillSets());
+    } catch (error) {
+      if (!isBridgeUnavailable(error)) {
+        console.error("list_skill_sets failed", error);
       }
     }
   }
@@ -203,6 +220,7 @@ function App() {
   useEffect(() => {
     void loadSkills();
     void loadPrograms();
+    void loadSets();
     // `tauri dev` would offer to replace itself with the released build.
     if (import.meta.env.MODE !== "development") {
       void checkAppUpdate(false);
@@ -344,6 +362,125 @@ function App() {
       setBusyKey(null);
     }
     await loadSkills();
+  }
+
+  /**
+   * Switch a group's skills in one tool together. Enabling leaves out broken
+   * skills and tools that hold the user's own same-named folder (never replaced
+   * in bulk), and holds back skills that may not suit the tool, offering them
+   * in one question at the end. One notice sums it up.
+   */
+  async function toggleGroup(key: string, skills: SkillRecord[], toolId: ToolId, enable: boolean) {
+    const tool = toolName(toolId);
+    const broken = enable ? skills.filter((skill) => skill.health === "broken" && !isEnabledIn(skill, toolId)) : [];
+    const conflicts = enable ? skills.filter((skill) => skill.health !== "broken" && hasConflictIn(skill, toolId)) : [];
+    const pending = skills.filter(
+      (skill) => skill.health !== "broken" && !hasConflictIn(skill, toolId) && isEnabledIn(skill, toolId) !== enable,
+    );
+    const held = enable ? pending.filter((skill) => compatWarning(skill, toolId)) : [];
+    const targets = pending.filter((skill) => !held.includes(skill));
+    const failed: Array<{ skill: SkillRecord; error: string }> = [];
+    let changed = 0;
+
+    setBusyKey(`group:${key}:${toolId}`);
+    setNotice(null);
+    try {
+      if (targets.length > 0) {
+        const result = await api.setTargets(
+          targets.map((skill) => skill.sourcePath),
+          toolId,
+          enable,
+        );
+        changed = result.succeeded.length;
+        for (const item of result.failed) {
+          const skill = targets.find((target) => target.sourcePath === item.sourcePath);
+          if (!skill) {
+            continue;
+          }
+          if (enable && item.error.includes("different content")) {
+            conflicts.push(skill);
+          } else {
+            failed.push({ skill, error: item.error });
+          }
+        }
+      }
+    } catch (error) {
+      console.error("set_skill_targets_bulk failed", error);
+      setNotice({ kind: "error", text: describeError(error) });
+      setBusyKey(null);
+      await loadSkills();
+      return;
+    }
+    setBusyKey(null);
+
+    // A long list would push the notice's button out of view: name three at most.
+    const names = (list: SkillRecord[]) => {
+      const shown = list.slice(0, 3).map((skill) => skill.name).join(t("compat.separator"));
+      return list.length > 3 ? t("group.namesMore", { names: shown, count: list.length }) : shown;
+    };
+    const reasons = [
+      conflicts.length > 0 ? t("group.skipConflict", { names: names(conflicts), tool }) : null,
+      broken.length > 0 ? t("group.skipBroken", { names: names(broken) }) : null,
+      held.length > 0 ? t("group.skipCompat", { names: names(held), tool }) : null,
+      // The sentence ends after the last reason, so drop the backend's own full stop.
+      ...failed.map(({ skill, error }) =>
+        t("group.skipFailed", { name: skill.name, reason: reasonText(error).replace(/[.。]\s*$/, "") }),
+      ),
+    ]
+      .filter((reason): reason is string => reason !== null)
+      .join(t("updates.reasonSeparator"));
+    const skipped = conflicts.length + broken.length + held.length + failed.length;
+    const values = { count: changed, tool, skipped, reasons };
+    setNotice({
+      kind: skipped === 0 ? "success" : changed === 0 && held.length === 0 ? "error" : "warning",
+      text: !enable
+        ? t(skipped === 0 ? "group.disabled" : "group.disabledSome", values)
+        : skipped === 0
+          ? t("group.enabled", values)
+          : t(changed === 0 ? "group.enabledNone" : "group.enabledSome", values),
+      actions:
+        held.length > 0
+          ? [
+              {
+                label: t("group.enableHeld", { count: held.length }),
+                run: () => void enableHeld(held.map((skill) => ({ path: skill.sourcePath, toolId }))),
+              },
+            ]
+          : undefined,
+    });
+    await loadSkills();
+  }
+
+  async function saveSet(id: string | null, name: string, members: string[]) {
+    setSaving(true);
+    setNotice(null);
+    try {
+      const saved = await api.saveSkillSet(id, name, members);
+      await loadSets();
+      go({ name: "main" });
+      setNotice({ kind: "success", text: t("sets.saved", { name: saved.name }) });
+    } catch (error) {
+      console.error("save_skill_set failed", error);
+      setNotice({ kind: "error", text: describeError(error) });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function deleteSet(set: SkillSet) {
+    setSaving(true);
+    setNotice(null);
+    try {
+      await api.deleteSkillSet(set.id);
+      await loadSets();
+      go({ name: "main" });
+      setNotice({ kind: "success", text: t("sets.deleted", { name: set.name }) });
+    } catch (error) {
+      console.error("delete_skill_set failed", error);
+      setNotice({ kind: "error", text: describeError(error) });
+    } finally {
+      setSaving(false);
+    }
   }
 
   async function addLocalToLibrary(skill: SkillRecord) {
@@ -871,10 +1008,13 @@ function App() {
 
   const editing = view.name === "edit" ? library.find((skill) => skill.sourcePath === view.path) : undefined;
   const showing = view.name === "detail" ? records.find((skill) => skill.sourcePath === view.path) : undefined;
+  const editingSet = view.name === "set" && view.id !== null ? sets.find((set) => set.id === view.id) : undefined;
   const backToMain = () => go({ name: "main" });
   const pageTitle =
     view.name === "edit"
       ? t("edit.title", { skill: editing?.name ?? "" })
+      : view.name === "set"
+        ? t(view.id === null ? "sets.titleNew" : "sets.titleEdit")
       : view.name === "detail"
         ? (showing?.name ?? "")
       : view.name === "add"
@@ -960,7 +1100,31 @@ function App() {
             onUnlinkSeries={(repository) => void unlinkSeries(repository)}
             onAddAllToLibrary={(skills) => void addAllToLibrary(skills)}
             home={home}
+            sets={sets}
+            onToggleGroup={(key, skills, toolId, enable) => void toggleGroup(key, skills, toolId, enable)}
+            onNewSet={() => go({ name: "set", id: null })}
+            onEditSet={(set) => go({ name: "set", id: set.id })}
           />
+        ) : null}
+
+        {view.name === "set" ? (
+          view.id === null || editingSet ? (
+            <SetEditView
+              key={view.id ?? "new"}
+              t={t}
+              set={editingSet ?? null}
+              sets={sets}
+              library={library}
+              saving={saving}
+              onSave={(name, members) => void saveSet(view.id, name, members)}
+              onDelete={(set) => void deleteSet(set)}
+              onCancel={backToMain}
+            />
+          ) : (
+            <div className="page-body">
+              <p className="empty-state">{t("sets.missing")}</p>
+            </div>
+          )
         ) : null}
 
         {view.name === "edit" ? (

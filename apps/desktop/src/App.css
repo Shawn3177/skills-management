@@ -1906,6 +1906,36 @@ a:hover {
   background: var(--danger-fill);
 }
 
+/* Part of a group is on in this tool: how much, as a bar under the logo. */
+.group-fill {
+  position: absolute;
+  right: 8px;
+  bottom: 2px;
+  left: 8px;
+  height: 3px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--line-strong);
+}
+
+.group-fill > span {
+  display: block;
+  height: 100%;
+  background: var(--success);
+}
+
+/* A tool's own tab: "3/8 on" and one enable-all / disable-all button. */
+.group-switch {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+}
+
+.search-field.set-filter {
+  width: 100%;
+}
+
 /* Detail page: tools a library skill may not suit. */
 .compat-list,
 .compat-findings {
