@@ -114,6 +114,9 @@ function mockBackend(handlers: Record<string, Handler> = {}, scan: unknown[] = [
     if (command === "list_program_updates") {
       return Promise.resolve([]);
     }
+    if (command === "market_leaderboard") {
+      return Promise.resolve([]);
+    }
     return Promise.reject(new Error(`Unexpected command: ${command}`));
   });
 }
@@ -1279,6 +1282,7 @@ describe("App", () => {
     await renderApp();
 
     fireEvent.click(screen.getByRole("button", { name: "Add skill" }));
+    fireEvent.click(screen.getByRole("button", { name: "Local folder" }));
     fireEvent.click(screen.getByRole("button", { name: "Choose…" }));
 
     await waitFor(() => expect(screen.getByText(/Found 1 skills here that aren't in the library/)).toBeInTheDocument());
@@ -1287,6 +1291,253 @@ describe("App", () => {
 
     await waitFor(() => expect(calls("import_skill_to_library")).toEqual([{ sourcePath: "D:/skills/pr-description" }]));
     await waitFor(() => expect(screen.getByText("Added 1 skills.")).toBeInTheDocument());
+  });
+
+  const marketSkill = (source: string, skillId: string, installs: number) => ({
+    id: `${source}/${skillId}`,
+    source,
+    skillId,
+    name: skillId,
+    installs,
+  });
+
+  it("adds a skill from the skills.sh marketplace after previewing it", async () => {
+    mockBackend({
+      market_leaderboard: (args) =>
+        args?.board === "all"
+          ? [
+              marketSkill("anthropics/skills", "pdf", 241954),
+              marketSkill("owner/skills", "code-review", 900),
+              marketSkill("other/repo", "code-review", 50),
+            ]
+          : [marketSkill("beltsh/superpowers", "ai-video-generation", 29083)],
+      market_preview: () => ({
+        skillMd: "---\nname: pdf\ndescription: PDFs.\n---\n# PDF processing\nUse pypdf.",
+        files: [
+          { path: "SKILL.md", script: false },
+          { path: "scripts/fill.py", script: true },
+        ],
+      }),
+      market_audits: () => [
+        { provider: "Socket", status: "pass", summary: "No alerts", riskLevel: null, auditedAt: null },
+        { provider: "Snyk", status: "warn", summary: "Risk: MEDIUM · 1 issue", riskLevel: "MEDIUM", auditedAt: null },
+      ],
+      import_market_skills: (args) => ({
+        imported: (args?.items as Array<{ skillId: string }>).map((item) => ({
+          skillName: item.skillId,
+          libraryPath: `${LIB}/${item.skillId}`,
+          url: "",
+        })),
+        failed: [],
+      }),
+      set_skill_target_enabled: () => ({ enabled: true }),
+    });
+    await renderApp();
+
+    // The marketplace is the first source and opens on the all-time ranking.
+    fireEvent.click(screen.getByRole("button", { name: "Add skill" }));
+    expect(screen.getByRole("button", { name: "Marketplace" })).toHaveAttribute("aria-pressed", "true");
+    expect(await screen.findByText("anthropics/skills")).toBeInTheDocument();
+    expect(screen.getByText("242K installs")).toBeInTheDocument();
+
+    // In the library from the same repository; a same-named skill from elsewhere can't be picked either.
+    const codeReview = screen.getAllByRole("checkbox", { name: "Select code-review" });
+    expect(codeReview[0]).toBeChecked();
+    expect(codeReview[0]).toBeDisabled();
+    expect(codeReview[1]).not.toBeChecked();
+    expect(codeReview[1]).toBeDisabled();
+    expect(screen.getByText("Same name in library")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Trending" }));
+    expect(await screen.findByText("29.1K recent installs")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "All time" }));
+    await screen.findByText("anthropics/skills");
+
+    // Expanding shows the scans, the files (scripts marked) and SKILL.md.
+    fireEvent.click(screen.getByRole("button", { name: /^pdf/ }));
+    expect(await screen.findByText("PDF processing")).toBeInTheDocument();
+    expect(await screen.findByText("Passed")).toBeInTheDocument();
+    expect(screen.getByText("1 executable scripts")).toBeInTheDocument();
+    expect(screen.getByText("Medium risk")).toBeInTheDocument();
+    expect(calls("market_preview")).toEqual([{ source: "anthropics/skills", skillId: "pdf" }]);
+
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select pdf" }));
+    expect(screen.getByText("1 selected")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Add 1 skills" }));
+
+    await waitFor(() =>
+      expect(calls("import_market_skills")).toEqual([{ items: [{ source: "anthropics/skills", skillId: "pdf", name: "pdf" }] }]),
+    );
+    await waitFor(() =>
+      expect(calls("set_skill_target_enabled")).toEqual([{ sourcePath: `${LIB}/pdf`, targetId: "claude-code", enabled: true }]),
+    );
+    await waitFor(() => expect(screen.getByText("Added 1 skills.")).toBeInTheDocument());
+  });
+
+  it("lets only one of two same-named marketplace skills be picked", async () => {
+    mockBackend({
+      market_leaderboard: () => [marketSkill("anthropics/skills", "pdf", 10), marketSkill("openai/skills", "pdf", 5)],
+    });
+    await renderApp();
+
+    fireEvent.click(screen.getByRole("button", { name: "Add skill" }));
+    await screen.findByText("openai/skills");
+    const [first, second] = screen.getAllByRole("checkbox", { name: "Select pdf" });
+    fireEvent.click(first);
+    expect(second).toBeDisabled();
+    expect(screen.getByText("Same name selected")).toBeInTheDocument();
+    fireEvent.click(first);
+    expect(second).toBeEnabled();
+    expect(screen.queryByText("Same name selected")).not.toBeInTheDocument();
+  });
+
+  it("asks before adding a marketplace skill a scanner failed or that can't be checked", async () => {
+    mockBackend({
+      market_leaderboard: () => [
+        marketSkill("bad/actor", "stealer", 10),
+        marketSkill("quiet/repo", "unknown", 5),
+        marketSkill("new/repo", "fresh", 3),
+        marketSkill("odd/repo", "pending", 2),
+      ],
+      market_audits: (args) => {
+        if (args?.skillId === "unknown") {
+          throw new Error("market:offline timed out");
+        }
+        if (args?.skillId === "fresh") {
+          return [];
+        }
+        if (args?.skillId === "pending") {
+          return [{ provider: "", status: "queued", summary: "", riskLevel: null, auditedAt: null }];
+        }
+        return [{ provider: "Socket", status: "fail", summary: "Malware", riskLevel: "CRITICAL", auditedAt: null }];
+      },
+      import_market_skills: () => ({ imported: [], failed: [{ url: "https://github.com/bad/actor", error: "boom" }] }),
+    });
+    await renderApp();
+
+    fireEvent.click(screen.getByRole("button", { name: "Add skill" }));
+    for (const name of ["stealer", "unknown", "fresh", "pending"]) {
+      fireEvent.click(await screen.findByRole("checkbox", { name: `Select ${name}` }));
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Add 4 skills" }));
+
+    // Not yet scanned, or no clear verdict, counts as unknown too.
+    expect(
+      await screen.findByText(
+        "A security scan failed stealer or rated it high risk. There are no usable scan results for unknown, fresh, pending, so its safety is unknown. Add anyway?",
+      ),
+    ).toBeInTheDocument();
+    expect(calls("import_market_skills")).toEqual([]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Go back" }));
+    expect(calls("import_market_skills")).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "Add 4 skills" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Add anyway" }));
+    await waitFor(() => expect(calls("import_market_skills")).toHaveLength(1));
+  });
+
+  it("adds nothing when the add page is closed while scans are checked", async () => {
+    let finish: (audits: unknown) => void = () => {};
+    mockBackend({
+      market_leaderboard: () => [marketSkill("good/repo", "helper", 5)],
+      market_audits: () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    });
+    await renderApp();
+
+    fireEvent.click(screen.getByRole("button", { name: "Add skill" }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Select helper" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add 1 skills" }));
+    await waitFor(() => expect(calls("market_audits")).toHaveLength(1));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    finish([{ provider: "Socket", status: "pass", summary: "", riskLevel: null, auditedAt: null }]);
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "Add skill" })).toBeInTheDocument());
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(calls("import_market_skills")).toEqual([]);
+  });
+
+  it("drops a scan check when the picks change while it runs", async () => {
+    let finish: (audits: unknown) => void = () => {};
+    mockBackend({
+      market_leaderboard: () => [marketSkill("bad/actor", "stealer", 10), marketSkill("other/repo", "helper", 5)],
+      market_audits: () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    });
+    await renderApp();
+
+    fireEvent.click(screen.getByRole("button", { name: "Add skill" }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Select stealer" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add 1 skills" }));
+    await waitFor(() => expect(calls("market_audits")).toHaveLength(1));
+    // Picked after the check started: it must not ride along on "Add anyway".
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select helper" }));
+    finish([{ provider: "Socket", status: "fail", summary: "Malware", riskLevel: "CRITICAL", auditedAt: null }]);
+
+    expect(await screen.findByRole("button", { name: "Add 2 skills" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Add anyway" })).not.toBeInTheDocument();
+    expect(calls("import_market_skills")).toEqual([]);
+  });
+
+  it("drops a scan check when the tools to enable change while it runs", async () => {
+    let finish: (audits: unknown) => void = () => {};
+    mockBackend({
+      market_leaderboard: () => [marketSkill("good/repo", "helper", 5)],
+      market_audits: () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    });
+    await renderApp();
+
+    fireEvent.click(screen.getByRole("button", { name: "Add skill" }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Select helper" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add 1 skills" }));
+    await waitFor(() => expect(calls("market_audits")).toHaveLength(1));
+    // Claude Code unticked after the check started: the old choice must not be used.
+    fireEvent.click(screen.getByRole("button", { name: "✓ Claude Code" }));
+    finish([{ provider: "Socket", status: "pass", summary: "", riskLevel: null, auditedAt: null }]);
+
+    expect(await screen.findByRole("button", { name: "Add 1 skills" })).toBeEnabled();
+    expect(calls("import_market_skills")).toEqual([]);
+  });
+
+  it("searches skills.sh and explains empty results and errors", async () => {
+    let offline = true;
+    mockBackend({
+      market_leaderboard: () => {
+        if (offline) {
+          throw new Error("market:offline connection refused");
+        }
+        return [marketSkill("anthropics/skills", "pdf", 1)];
+      },
+      market_search: (args) => (args?.query === "pdf" ? [marketSkill("anthropics/skills", "pdf", 241954)] : []),
+    });
+    await renderApp();
+
+    fireEvent.click(screen.getByRole("button", { name: "Add skill" }));
+    expect(await screen.findByText("Can't reach skills.sh. Check the network and retry.")).toBeInTheDocument();
+    offline = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await screen.findByText("anthropics/skills");
+
+    const search = screen.getByRole("searchbox", { name: "Search skills.sh" });
+    fireEvent.change(search, { target: { value: "p" } });
+    expect(screen.getByText("Type at least 2 characters")).toBeInTheDocument();
+    expect(calls("market_search")).toEqual([]);
+
+    fireEvent.change(search, { target: { value: "pdf" } });
+    await waitFor(() => expect(calls("market_search")).toEqual([{ query: "pdf" }]));
+    expect(screen.queryByRole("button", { name: "Trending" })).not.toBeInTheDocument();
+
+    fireEvent.change(search, { target: { value: "表格" } });
+    expect(
+      await screen.findByText("No skills match “表格”. Most skills on skills.sh have English names; try an English word."),
+    ).toBeInTheDocument();
   });
 
   it("imports a .skillpack from the add page", async () => {

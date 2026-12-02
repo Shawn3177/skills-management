@@ -117,6 +117,34 @@ export type BatchImportResult = {
 
 export type ImportPackResult = { imported: number; skillCount: number; libraryPaths: string[] };
 
+/** A skill listed on skills.sh whose source is a GitHub repository. */
+export type MarketSkill = {
+  /** `owner/repo/skillId`. */
+  id: string;
+  /** `owner/repo` on GitHub. */
+  source: string;
+  skillId: string;
+  name: string;
+  /** All-time installs; on the trending board, recent installs. */
+  installs: number;
+};
+
+export type MarketPreview = {
+  skillMd: string | null;
+  files: Array<{ path: string; script: boolean }>;
+};
+
+/** One scanner's verdict as skills.sh shows it. */
+export type MarketAudit = {
+  provider: string;
+  status: "pass" | "warn" | "fail" | string;
+  summary: string;
+  riskLevel: string | null;
+  auditedAt: string | null;
+};
+
+export type MarketItem = { source: string; skillId: string; name: string };
+
 export type UpdateState =
   | "up-to-date"
   | "update-available"
@@ -180,6 +208,11 @@ export const api = {
   importFromGithub: (url: string) => invoke<GithubImportResult>("import_from_github", { url }),
   linkSeries: (url: string) => invoke<LinkSeriesResult>("link_github_series", { url }),
   importGithubSkills: (urls: string[]) => invoke<BatchImportResult>("import_github_skills", { urls }),
+  marketLeaderboard: (board: "all" | "trending") => invoke<MarketSkill[]>("market_leaderboard", { board }),
+  marketSearch: (query: string) => invoke<MarketSkill[]>("market_search", { query }),
+  marketPreview: (source: string, skillId: string) => invoke<MarketPreview>("market_preview", { source, skillId }),
+  marketAudits: (source: string, skillId: string) => invoke<MarketAudit[]>("market_audits", { source, skillId }),
+  importMarketSkills: (items: MarketItem[]) => invoke<BatchImportResult>("import_market_skills", { items }),
   githubAccount: () => invoke<GithubAccount>("github_account"),
   connectGithubToken: (token: string) => invoke<GithubAccount>("connect_github_token", { token }),
   connectGithubCli: () => invoke<GithubAccount>("connect_github_cli"),

@@ -16,7 +16,7 @@ The product should feel closer to CC Switch than to a web dashboard: a lightweig
 ## Non-Goals
 
 - No cloud sync in v1.
-- No online marketplace in v1.
+- No marketplace of our own. Browsing public skills reads skills.sh; see `2026-12-02-skill-market-design.md`.
 - No account system in v1.
 - No provider switching, proxy, usage dashboard, or session manager in v1.
 - No promise that every VS Code extension has identical enable/disable semantics.

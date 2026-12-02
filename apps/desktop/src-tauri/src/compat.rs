@@ -26,7 +26,7 @@ const MAX_DEPTH: usize = 6;
 /// wrapper: on its own in a tool folder, the file it points at is missing.
 const WRAPPER_MAX_BODY_CHARS: usize = 600;
 const EXCERPT_CHARS: usize = 120;
-const SCRIPT_EXTENSIONS: [&str; 9] = ["sh", "bash", "py", "js", "mjs", "cjs", "ts", "ps1", "rb"];
+pub(crate) const SCRIPT_EXTENSIONS: [&str; 11] = ["sh", "bash", "py", "js", "mjs", "cjs", "ts", "ps1", "rb", "bat", "cmd"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]

@@ -1350,6 +1350,119 @@ a:hover {
   margin: 0 12px 12px 40px;
 }
 
+/* ---------- Skill marketplace (skills.sh) ---------- */
+
+.search-field.market-search {
+  width: 240px;
+  min-height: 28px;
+}
+
+.market-row .series-toggle {
+  gap: 8px;
+}
+
+.market-row.open .series-chevron {
+  transform: rotate(90deg);
+}
+
+.market-installs {
+  flex: none;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.market-message {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.market-details {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin: 0 12px 12px 40px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.market-details h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 6px;
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.market-audits {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.market-audits li {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.market-audit-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.market-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+}
+
+.market-file {
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: var(--soft);
+  color: var(--text-2);
+}
+
+.market-file.script {
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+
+.market-skill-md {
+  max-height: 320px;
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.tag.danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.risk-question {
+  display: inline-flex;
+  flex: 1 1 320px;
+  align-items: center;
+  gap: 6px;
+  color: var(--warning);
+}
+
+.risk-question svg {
+  flex: none;
+}
+
 .account-card {
   flex-direction: row;
   align-items: center;
