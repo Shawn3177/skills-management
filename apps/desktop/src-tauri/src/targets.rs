@@ -2,7 +2,7 @@ use crate::fs_ops::{
     copy_skill_dir, default_data_root, display_path, home_dir, safe_folder_name,
     same_skill_content, unique_timestamped_path, unix_ms, LINK_MARKER_FILE,
 };
-use crate::trash::unique_trash_path;
+use crate::trash::{move_to_trash, TrashReason, TrashRecord};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -189,9 +189,7 @@ pub fn set_skill_target_enabled_with_options(
             // A copy the tool has switched off (no SKILL.md, e.g. only
             // SKILL.md.disabled): set it aside in the trash and install fresh.
             if !destination.join("SKILL.md").is_file() {
-                let trash_path = unique_trash_path(data_root, &format!("{}-{skill_name}-disabled", target.id))?;
-                fs::rename(&destination, &trash_path)
-                    .map_err(|error| format!("Could not move the disabled copy to trash: {error}"))?;
+                move_to_trash(data_root, &destination, &TrashRecord::tool(target.id, &skill_name, TrashReason::ToolDisabled))?;
                 return with_variant(enable_target_copy(&source_canonical, &copy_from, &target, &destination, &skill_name), variant);
             }
             if same_skill_content(&copy_from, &destination) {
@@ -208,9 +206,7 @@ pub fn set_skill_target_enabled_with_options(
                 });
             }
             if replace_existing {
-                let trash_path = unique_trash_path(data_root, &format!("{}-{skill_name}-replaced", target.id))?;
-                fs::rename(&destination, &trash_path)
-                    .map_err(|error| format!("Could not move the existing folder to trash: {error}"))?;
+                move_to_trash(data_root, &destination, &TrashRecord::tool(target.id, &skill_name, TrashReason::Replaced))?;
             }
         }
         enable_target_copy(
@@ -444,9 +440,7 @@ fn disable_target_copy(
         ));
     }
 
-    let trash_path = unique_trash_path(data_root, &format!("{}-{skill_name}", target.id))?;
-    fs::rename(destination, &trash_path)
-        .map_err(|error| format!("Could not move managed target folder to trash: {error}"))?;
+    move_to_trash(data_root, destination, &TrashRecord::tool(target.id, skill_name, TrashReason::Disabled))?;
 
     Ok(TargetToggleResult {
         target_id: target.id.to_string(),
@@ -611,6 +605,8 @@ pub struct RemoveResult {
     /// Tools whose managed copy was moved to the trash first.
     pub removed_from: Vec<String>,
     pub message: String,
+    /// The trash entry it went to (restoring it undoes the removal).
+    pub trash_id: String,
 }
 
 /// After a tool's own skill folder was imported into the library, mark that
@@ -696,7 +692,7 @@ pub fn remove_skill_from_library(library_path: String) -> Result<RemoveResult, S
         .iter()
         .map(|id| target_root_for(id).map(|root| (*id, root)))
         .collect::<Result<Vec<_>, _>>()?;
-    remove_skill_from_library_with_roots(Path::new(&library_path), &data_root, &roots)
+    remove_skill_from_library_with_roots(Path::new(&library_path), &data_root, &roots, TrashReason::Removed)
 }
 
 /// Soft-delete a shared-library skill: every tool's managed copy goes to the
@@ -706,6 +702,7 @@ pub fn remove_skill_from_library_with_roots(
     library_path: &Path,
     data_root: &Path,
     target_roots: &[(&str, PathBuf)],
+    reason: TrashReason,
 ) -> Result<RemoveResult, String> {
     let source_canonical = validate_library_source(library_path, data_root)?;
     let library_root = data_root
@@ -718,29 +715,31 @@ pub fn remove_skill_from_library_with_roots(
 
     let skill_name = skill_folder_name(library_path);
     let mut removed_from = Vec::new();
+    let mut enabled_in = Vec::new();
     for (id, root) in target_roots {
         let copy = root.join(&skill_name);
         if copy.exists() && marker_matches(&copy, &source_canonical, id) {
             let result = set_skill_target_enabled_with_root(library_path, id, false, data_root, root)?;
             removed_from.push(result.target_name);
+            enabled_in.push(id.to_string());
         }
     }
 
-    let trash_path = unique_trash_path(data_root, &format!("library-{skill_name}"))?;
     let library_folder = source_canonical
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| skill_name.clone());
-    fs::rename(&source_canonical, &trash_path)
-        .map_err(|error| format!("Could not move the skill to trash: {error}"))?;
+    let record = TrashRecord { enabled_in, ..TrashRecord::library(&library_folder, reason) };
+    let trashed = move_to_trash(data_root, &source_canonical, &record)?;
     // Best effort: the skill itself is already gone from the library.
-    let _ = crate::variants::trash_variants(data_root, &library_folder);
+    let _ = crate::variants::trash_variants(data_root, &library_folder, reason);
     let _ = crate::variants::forget_choices(data_root, &library_folder);
 
     Ok(RemoveResult {
         message: format!("Moved {skill_name} to trash."),
         skill_name,
         removed_from,
+        trash_id: trashed.id,
     })
 }
 
@@ -779,7 +778,8 @@ mod tests {
         // Disabling and removing leave nothing behind, versions included.
         let disabled = set_skill_target_enabled_with_root(&library_skill, "codex", false, &data_root, &codex_root).unwrap();
         assert!(disabled.changed);
-        remove_skill_from_library_with_roots(&library_skill, &data_root, &[("claude-code", claude_root.clone())]).unwrap();
+        remove_skill_from_library_with_roots(&library_skill, &data_root, &[("claude-code", claude_root.clone())], TrashReason::Removed)
+            .unwrap();
         assert!(!data_root.join("variants").join("dev").exists());
 
         for dir in [data_root, codex_root, claude_root] {
@@ -1078,6 +1078,7 @@ mod tests {
             &library_skill,
             &data_root,
             &[("codex", codex_root.clone()), ("claude-code", claude_root.clone())],
+            TrashReason::Removed,
         )
         .unwrap();
 

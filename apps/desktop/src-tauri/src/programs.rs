@@ -106,7 +106,12 @@ fn set_with_roots(
 
     let library = data_root.join("library").join(skill_name);
     let (removed_from_library, removed_from) = if library.is_dir() {
-        let removed = targets::remove_skill_from_library_with_roots(&library, data_root, target_roots)?;
+        let removed = targets::remove_skill_from_library_with_roots(
+            &library,
+            data_root,
+            target_roots,
+            crate::trash::TrashReason::Program,
+        )?;
         (true, removed.removed_from)
     } else {
         (false, Vec::new())
@@ -257,6 +262,11 @@ fn last_lines(text: &str, lines: usize) -> String {
 
 fn programs_path(data_root: &Path) -> PathBuf {
     data_root.join(PROGRAMS_FILE)
+}
+
+/// Skills a program installs (their folder names).
+pub(crate) fn program_skill_names(data_root: &Path) -> Result<Vec<String>, String> {
+    Ok(read_json_store::<Programs>(&programs_path(data_root))?.into_keys().collect())
 }
 
 #[cfg(test)]

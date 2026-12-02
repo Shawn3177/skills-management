@@ -16,7 +16,7 @@
 
 use crate::fs_ops::{unique_timestamped_path, SOURCE_MARKER_FILE};
 use crate::snapshot::{extract_subdir, RepoSnapshot};
-use crate::trash::unique_trash_path;
+use crate::trash::{move_to_trash, TrashReason, TrashRecord};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -179,19 +179,24 @@ fn read_dirs(snapshot: &mut dyn RepoSnapshot, dirs: &[String]) -> Result<BTreeMa
     Ok(contents)
 }
 
-/// Extract the found versions into one staging folder (`<staging>/<tool id>`).
-/// `None` when nothing was found.
+/// Where versions are staged when nothing else holds them (next to the
+/// versions themselves, so putting them in place is a rename).
+pub fn staging_parent(data_root: &Path) -> PathBuf {
+    data_root.join(VARIANTS_DIR)
+}
+
+/// Extract the found versions into one staging folder (`<staging>/<tool id>`)
+/// inside `parent`, which must be in the data root. `None` when nothing was found.
 pub fn stage(
     snapshot: &mut dyn RepoSnapshot,
     found: &[(String, String)],
-    data_root: &Path,
+    parent: &Path,
 ) -> Result<Option<PathBuf>, String> {
     if found.is_empty() {
         return Ok(None);
     }
-    let root = data_root.join(VARIANTS_DIR);
-    fs::create_dir_all(&root).map_err(|error| format!("Could not create the versions folder: {error}"))?;
-    let staging = unique_timestamped_path(&root, STAGING_PREFIX);
+    fs::create_dir_all(parent).map_err(|error| format!("Could not create the versions folder: {error}"))?;
+    let staging = unique_timestamped_path(parent, STAGING_PREFIX);
     for (tool, dir) in found {
         if let Err(error) = extract_subdir(snapshot, dir, &staging.join(tool)) {
             let _ = fs::remove_dir_all(&staging);
@@ -209,8 +214,10 @@ pub fn variants_dir(data_root: &Path, library_folder: &str) -> PathBuf {
 /// Make `staged` the skill's tool versions: the current ones (if any) go to
 /// the trash first. `None` just moves the current ones to the trash.
 pub fn put_in_place(data_root: &Path, library_folder: &str, staged: Option<&Path>) -> Result<(), String> {
-    trash_variants(data_root, library_folder)?;
+    trash_variants(data_root, library_folder, TrashReason::Updated)?;
     if let Some(staged) = staged {
+        fs::create_dir_all(staging_parent(data_root))
+            .map_err(|error| format!("Could not create the versions folder: {error}"))?;
         fs::rename(staged, variants_dir(data_root, library_folder))
             .map_err(|error| format!("Could not put the tool versions in place: {error}"))?;
     }
@@ -218,13 +225,12 @@ pub fn put_in_place(data_root: &Path, library_folder: &str, staged: Option<&Path
 }
 
 /// Move a skill's tool versions to the trash (when it leaves the library).
-pub fn trash_variants(data_root: &Path, library_folder: &str) -> Result<(), String> {
+pub fn trash_variants(data_root: &Path, library_folder: &str, reason: TrashReason) -> Result<(), String> {
     let current = variants_dir(data_root, library_folder);
     if !current.exists() {
         return Ok(());
     }
-    let trash = unique_trash_path(data_root, &format!("variants-{library_folder}"))?;
-    fs::rename(&current, trash).map_err(|error| format!("Could not move the old tool versions to trash: {error}"))
+    move_to_trash(data_root, &current, &TrashRecord::variants(library_folder, reason)).map(|_| ())
 }
 
 /// A library skill's version folder for one tool, when it has one (whether
