@@ -68,14 +68,21 @@ pub struct TargetToggleResult {
     pub variant: Option<String>,
 }
 
+/// One switch applied to many skills, skill by skill: one failing (a folder
+/// the user owns in the way, say) does not stop the rest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BulkToggleResult {
-    pub succeeded: usize,
-    pub failed: usize,
-    pub target_id: String,
-    pub target_name: String,
-    pub enabled: bool,
+    /// Library paths now in the asked state.
+    pub succeeded: Vec<String>,
+    pub failed: Vec<BulkToggleFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkToggleFailure {
+    pub source_path: String,
+    pub error: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,38 +138,14 @@ fn set_skill_targets_bulk_with_root(
     target_root: &Path,
 ) -> Result<BulkToggleResult, String> {
     let target = target_profile_with_root(target_id, target_root)?;
-
-    let mut succeeded = 0usize;
-    let mut failed = 0usize;
-    let mut last_error: Option<String> = None;
-
-    for source_path in &source_paths {
-        match set_skill_target_enabled_with_root(
-            Path::new(source_path),
-            target.id,
-            enabled,
-            data_root,
-            &target.root,
-        ) {
-            Ok(_) => succeeded += 1,
-            Err(error) => {
-                failed += 1;
-                last_error = Some(error);
-            }
+    let mut result = BulkToggleResult { succeeded: Vec::new(), failed: Vec::new() };
+    for source_path in source_paths {
+        match set_skill_target_enabled_with_root(Path::new(&source_path), target.id, enabled, data_root, &target.root) {
+            Ok(_) => result.succeeded.push(source_path),
+            Err(error) => result.failed.push(BulkToggleFailure { source_path, error }),
         }
     }
-
-    if succeeded == 0 {
-        return Err(last_error.unwrap_or_else(|| "No skills were updated.".to_string()));
-    }
-
-    Ok(BulkToggleResult {
-        succeeded,
-        failed,
-        target_id: target.id.to_string(),
-        target_name: target.name.to_string(),
-        enabled,
-    })
+    Ok(result)
 }
 
 pub fn set_skill_target_enabled_with_root(
@@ -188,6 +171,9 @@ pub fn set_skill_target_enabled_with_options(
 ) -> Result<TargetToggleResult, String> {
     let target = target_profile_with_root(target_id, target_root_override)?;
     let source_canonical = validate_library_source(source_path, data_root)?;
+    if enabled {
+        crate::variants::check_choices_readable(data_root)?;
+    }
     let skill_name = skill_folder_name(source_path);
     let destination = target.root.join(&skill_name);
     // The tool's own version of the skill when it has one; markers still name
@@ -538,11 +524,7 @@ fn write_marker(
         managed_by: "Skills Manage".to_string(),
         created_at_unix_ms: unix_ms(),
     };
-    let contents = serde_json::to_string_pretty(&marker)
-        .map_err(|error| format!("Could not serialize managed marker: {error}"))?;
-
-    fs::write(destination.join(LINK_MARKER_FILE), contents)
-        .map_err(|error| format!("Could not write managed marker: {error}"))
+    crate::fs_ops::write_json_store(&destination.join(LINK_MARKER_FILE), &marker)
 }
 
 fn marker_matches(target_dir: &Path, source_canonical: &Path, target_id: &str) -> bool {
@@ -686,12 +668,18 @@ pub fn refresh_managed_copies(
 ) -> (Vec<String>, Vec<String>) {
     let mut refreshed = Vec::new();
     let mut failed = Vec::new();
+    // Checked before any copy is taken away, as putting it back needs the choices.
+    let choices = crate::variants::check_choices_readable(data_root);
     for (id, root) in target_roots {
         let copy = managed_skill_dir(root, library_path);
         if !(copy.exists() && is_managed_target_copy(&copy, library_path, id)) {
             continue;
         }
         let name = target_name_for(id).unwrap_or(id).to_string();
+        if choices.is_err() {
+            failed.push(name);
+            continue;
+        }
         let result = set_skill_target_enabled_with_root(library_path, id, false, data_root, root)
             .and_then(|_| set_skill_target_enabled_with_root(library_path, id, true, data_root, root));
         match result {
@@ -945,31 +933,33 @@ mod tests {
     }
 
     #[test]
-    fn bulk_enables_multiple_library_skills() {
+    fn bulk_toggles_each_skill_and_reports_the_ones_in_the_way() {
         let data_root = unique_temp_dir("data-root-bulk-enable");
         let first = create_library_skill(&data_root, "bulk-one");
         let second = create_library_skill(&data_root, "bulk-two");
+        let blocked = create_library_skill(&data_root, "bulk-blocked");
         let target_root = unique_temp_dir("codex-bulk-enable");
+        // The user's own, different folder of the same name stays untouched.
+        fs::create_dir_all(target_root.join("bulk-blocked")).unwrap();
+        fs::write(target_root.join("bulk-blocked").join("SKILL.md"), "mine").unwrap();
+        let paths = [&first, &blocked, &second].map(|path| path.display().to_string());
 
-        let result = set_skill_targets_bulk_with_root(
-            vec![first.display().to_string(), second.display().to_string()],
-            "codex",
-            true,
-            &data_root,
-            &target_root,
-        )
-        .unwrap();
+        let result = set_skill_targets_bulk_with_root(paths.to_vec(), "codex", true, &data_root, &target_root).unwrap();
 
-        assert_eq!(result.succeeded, 2);
-        assert_eq!(result.failed, 0);
-        assert!(target_root
-            .join("bulk-one")
-            .join(".skills-manage-link.json")
-            .is_file());
-        assert!(target_root
-            .join("bulk-two")
-            .join(".skills-manage-link.json")
-            .is_file());
+        assert_eq!(result.succeeded, [paths[0].clone(), paths[2].clone()]);
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(result.failed[0].source_path, paths[1]);
+        assert!(result.failed[0].error.contains("different content"), "{}", result.failed[0].error);
+        assert!(target_root.join("bulk-one").join(".skills-manage-link.json").is_file());
+        assert!(target_root.join("bulk-two").join(".skills-manage-link.json").is_file());
+        assert_eq!(fs::read_to_string(target_root.join("bulk-blocked").join("SKILL.md")).unwrap(), "mine");
+
+        // Switching the group off removes only the copies Skills Manage placed.
+        let off = set_skill_targets_bulk_with_root(paths.to_vec(), "codex", false, &data_root, &target_root).unwrap();
+        assert_eq!(off.succeeded.len() + off.failed.len(), 3);
+        assert!(!target_root.join("bulk-one").exists());
+        assert!(!target_root.join("bulk-two").exists());
+        assert_eq!(fs::read_to_string(target_root.join("bulk-blocked").join("SKILL.md")).unwrap(), "mine");
 
         fs::remove_dir_all(data_root).unwrap();
         fs::remove_dir_all(target_root).unwrap();

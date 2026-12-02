@@ -32,6 +32,15 @@ export type TargetToggleResult = {
   variant?: string | null;
 };
 
+/** One switch applied to many skills: the ones that changed, and why others did not. */
+export type BulkToggleResult = {
+  succeeded: string[];
+  failed: Array<{ sourcePath: string; error: string }>;
+};
+
+/** A named group of library skills (members are library folder names). */
+export type SkillSet = { id: string; name: string; skills: string[] };
+
 export type CompatReport = {
   targetId: string;
   targetName: string;
@@ -195,6 +204,12 @@ export const api = {
       "set_skill_target_enabled",
       replaceExisting ? { sourcePath, targetId, enabled, replaceExisting } : { sourcePath, targetId, enabled },
     ),
+  setTargets: (sourcePaths: string[], targetId: ToolId, enabled: boolean) =>
+    invoke<BulkToggleResult>("set_skill_targets_bulk", { sourcePaths, targetId, enabled }),
+  listSkillSets: () => invoke<SkillSet[]>("list_skill_sets"),
+  saveSkillSet: (id: string | null, name: string, skills: string[]) =>
+    invoke<SkillSet>("save_skill_set", { id, name, skills }),
+  deleteSkillSet: (id: string) => invoke<void>("delete_skill_set", { id }),
   checkCompat: (sourcePath: string, targetId: ToolId) => invoke<CompatReport>("check_skill_compat", { sourcePath, targetId }),
   acknowledgeCompat: (sourcePath: string, targetId: ToolId) =>
     invoke<CompatReport>("acknowledge_skill_compat", { sourcePath, targetId }),

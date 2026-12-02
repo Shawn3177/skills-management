@@ -301,21 +301,17 @@ fn folder_name(library_skill_dir: &Path) -> String {
 /// library folder -> tool id -> choice. Only tools the user switched appear.
 type Prefs = BTreeMap<String, BTreeMap<String, VariantChoice>>;
 
+/// For showing choices: an unreadable file reads as no choices. Installing
+/// checks `check_choices_readable` first, and saving one fails instead of
+/// replacing the file.
 fn load_prefs(data_root: &Path) -> Prefs {
-    fs::read_to_string(data_root.join(PREFS_FILE))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    crate::fs_ops::read_json_store(&data_root.join(PREFS_FILE)).unwrap_or_default()
 }
 
-fn save_prefs(data_root: &Path, prefs: &Prefs) -> Result<(), String> {
-    fs::create_dir_all(data_root).map_err(|error| format!("Could not create the data folder: {error}"))?;
-    let text = serde_json::to_string_pretty(prefs).map_err(|error| error.to_string())?;
-    // Write beside the file, then swap, so a crash never leaves half a file.
-    let staging = data_root.join(format!("{PREFS_FILE}.tmp"));
-    fs::write(&staging, text).map_err(|error| format!("Could not save the version choice: {error}"))?;
-    fs::rename(&staging, data_root.join(PREFS_FILE))
-        .map_err(|error| format!("Could not save the version choice: {error}"))
+/// Fails when the saved version choices can't be read, so a skill is never
+/// installed by a guessed choice.
+pub fn check_choices_readable(data_root: &Path) -> Result<(), String> {
+    crate::fs_ops::read_json_store::<Prefs>(&data_root.join(PREFS_FILE)).map(|_| ())
 }
 
 fn choice_in(prefs: &Prefs, folder: &str, target_id: &str) -> VariantChoice {
@@ -333,19 +329,23 @@ fn choice_for(library_skill_dir: &Path, target_id: &str) -> VariantChoice {
 }
 
 fn save_choice(data_root: &Path, folder: &str, target_id: &str, choice: VariantChoice) -> Result<(), String> {
-    let mut prefs = load_prefs(data_root);
-    prefs.entry(folder.to_string()).or_default().insert(target_id.to_string(), choice);
-    save_prefs(data_root, &prefs)
+    crate::fs_ops::update_json_store(&data_root.join(PREFS_FILE), |prefs: &mut Prefs| {
+        prefs.entry(folder.to_string()).or_default().insert(target_id.to_string(), choice);
+        Ok(())
+    })
 }
 
 /// Drop a skill's choices when it leaves the library, so a later skill with
 /// the same folder name starts fresh.
 pub fn forget_choices(data_root: &Path, library_folder: &str) -> Result<(), String> {
-    let mut prefs = load_prefs(data_root);
-    if prefs.remove(library_folder).is_none() {
+    let path = data_root.join(PREFS_FILE);
+    if !crate::fs_ops::read_json_store::<Prefs>(&path)?.contains_key(library_folder) {
         return Ok(());
     }
-    save_prefs(data_root, &prefs)
+    crate::fs_ops::update_json_store(&path, |prefs: &mut Prefs| {
+        prefs.remove(library_folder);
+        Ok(())
+    })
 }
 
 pub fn set_variant_choice(
@@ -557,6 +557,19 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(fs::read_to_string(&claude_copy).unwrap(), "claude version");
         assert_eq!(list(&library_skill)[0].choice, VariantChoice::Variant);
+
+        // Unreadable choices: no copy is installed or refreshed by a guess.
+        let prefs_path = data_root.join(PREFS_FILE);
+        fs::write(&prefs_path, r#"{"dev":{"claude-code":"default"},}"#).unwrap();
+        let (refreshed, failed) =
+            crate::targets::refresh_managed_copies(&library_skill, &data_root, &[("claude-code", claude_root.clone())]);
+        assert!(refreshed.is_empty() && failed == ["Claude Code"]);
+        assert_eq!(fs::read_to_string(&claude_copy).unwrap(), "claude version", "the copy stays as it was");
+        let other_root = data_root.join("other-root");
+        assert!(crate::targets::set_skill_target_enabled_with_root(&library_skill, "claude-code", true, &data_root, &other_root)
+            .is_err());
+        assert!(!other_root.join("dev").exists());
+        fs::write(&prefs_path, "{}").unwrap();
 
         // A tool with no version of its own has nothing to choose, and an
         // unenabled tool just remembers the choice.

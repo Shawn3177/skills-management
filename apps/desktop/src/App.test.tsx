@@ -111,7 +111,7 @@ function mockBackend(handlers: Record<string, Handler> = {}, scan: unknown[] = [
     if (command === "get_app_status") {
       return Promise.resolve(appStatus);
     }
-    if (command === "list_program_updates") {
+    if (command === "list_program_updates" || command === "list_skill_sets") {
       return Promise.resolve([]);
     }
     if (command === "market_leaderboard") {
@@ -460,6 +460,258 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Find sources" }));
     fireEvent.click(screen.getByRole("button", { name: "Unlink anthropics/skills" }));
     await waitFor(() => expect(calls("unlink_github_series")).toEqual([{ repository: "anthropics/skills" }]));
+  });
+
+  describe("switching a whole group", () => {
+    const member = (name: string, extra: Record<string, unknown> = {}) => ({
+      ...review,
+      id: name,
+      name,
+      sourcePath: `${LIB}/${name}`,
+      sourceUrl: `https://github.com/owner/skills/tree/main/${name}`,
+      targets: targets(false, false),
+      ...extra,
+    });
+    // owner/skills: one on everywhere, one off, one with the user's own folder
+    // in Claude Code, one broken, one that may not suit Claude Code.
+    const docx = member("docx");
+    const pdf = member("pdf", {
+      targets: [
+        { id: "claude-code", name: "Claude Code", enabled: false, conflict: true },
+        { id: "codex", name: "Codex", enabled: false },
+        { id: "vs-code", name: "VS Code", enabled: false },
+      ],
+    });
+    const xlsx = member("xlsx", { health: "broken" });
+    const codexFinding = { ruleId: "cx-tools", level: "degraded", token: "apply_patch", file: "SKILL.md", line: 3, excerpt: "" };
+    const slides = member("slides", {
+      compat: [{ targetId: "claude-code", level: "degraded", count: 1, first: codexFinding, acknowledged: false }],
+    });
+    const group = [review, docx, pdf, xlsx, slides];
+
+    it("shows how much of a repository group each tool has and enables the rest in one click", async () => {
+      const toolFolderSkill = { ...localOnly, detectedSourceUrl: "https://github.com/other/pack/tree/main/pr-description" };
+      const toolFolderSibling = { ...toolFolderSkill, id: "pr-review", name: "pr-review", sourcePath: "C:/Users/example/.claude/skills/pr-review" };
+      mockBackend(
+        {
+          set_skill_targets_bulk: (args) => ({ succeeded: args?.sourcePaths, failed: [] }),
+          set_skill_target_enabled: () => ({ enabled: true }),
+        },
+        [...group, toolFolderSkill, toolFolderSibling],
+      );
+      render(<App />);
+
+      const pills = within(await screen.findByRole("group", { name: "owner/skills status by tool" }));
+      // Broken skills and the user's own folders are not counted.
+      const claude = pills.getByRole("button", { name: "Enable 2 from owner/skills in Claude Code" });
+      expect(claude).toHaveAttribute("aria-pressed", "mixed");
+      expect(claude).toHaveAttribute("title", "Claude Code: 1/3 enabled · 2 left out, to handle individually · click to enable 2");
+      expect(pills.getByRole("button", { name: "Enable 3 from owner/skills in Codex" })).toHaveAttribute(
+        "aria-pressed",
+        "mixed",
+      );
+      // Skills still in a tool's own folder can't be switched as a group.
+      expect(screen.getByRole("button", { name: "Expand other/pack" })).toBeInTheDocument();
+      expect(screen.queryByRole("group", { name: "other/pack status by tool" })).not.toBeInTheDocument();
+
+      fireEvent.click(claude);
+
+      await waitFor(() =>
+        expect(calls("set_skill_targets_bulk")).toEqual([
+          { sourcePaths: [docx.sourcePath], targetId: "claude-code", enabled: true },
+        ]),
+      );
+      expect(
+        await screen.findByText(
+          // Skipped counts only what the click meant to switch; the rest were left out from the start.
+          "Enabled 1 in Claude Code; skipped 1: slides: may not work with Claude Code. 2 left out, to handle individually: pdf: Claude Code already has a different version; xlsx: missing files.",
+        ),
+      ).toBeInTheDocument();
+      expect(calls("set_skill_target_enabled")).toHaveLength(0);
+
+      fireEvent.click(screen.getByRole("button", { name: "Enable anyway (1)" }));
+      await waitFor(() =>
+        expect(calls("set_skill_target_enabled")).toEqual([
+          { sourcePath: slides.sourcePath, targetId: "claude-code", enabled: true },
+        ]),
+      );
+    });
+
+    it("disables a group that is fully on, and reports the ones that failed or stay on", async () => {
+      const on = (name: string, extra: Record<string, unknown> = {}) =>
+        member(name, { targets: targets(false, true), ...extra });
+      mockBackend(
+        {
+          set_skill_targets_bulk: (args) => ({
+            succeeded: [(args?.sourcePaths as string[])[0]],
+            failed: [{ sourcePath: (args?.sourcePaths as string[])[1], error: "Access is denied." }],
+          }),
+        },
+        [on("docx"), on("pdf"), on("xlsx", { health: "broken" })],
+      );
+      render(<App />);
+
+      const codex = await screen.findByRole("button", { name: "Disable 2 from owner/skills in Codex" });
+      expect(codex).toHaveAttribute("aria-pressed", "true");
+      expect(screen.getByRole("button", { name: "Enable 2 from owner/skills in Claude Code" })).toHaveAttribute(
+        "aria-pressed",
+        "false",
+      );
+      fireEvent.click(codex);
+
+      await waitFor(() =>
+        expect(calls("set_skill_targets_bulk")).toEqual([
+          { sourcePaths: [`${LIB}/docx`, `${LIB}/pdf`], targetId: "codex", enabled: false },
+        ]),
+      );
+      expect(
+        await screen.findByText(
+          "Disabled 1 in Codex; could not disable 1: pdf failed: Access is denied. 1 left out, to handle individually: xlsx: missing files.",
+        ),
+      ).toBeInTheDocument();
+    });
+
+    it("offers one enable-all button in a tool's tab, acting only on the skills a search shows", async () => {
+      const office = (name: string) => member(name, { description: "Office files." });
+      mockBackend({ set_skill_targets_bulk: (args) => ({ succeeded: args?.sourcePaths, failed: [] }) }, [
+        review,
+        office("docx"),
+        office("pdf"),
+        member("slides"),
+      ]);
+      render(<App />);
+      await screen.findByRole("group", { name: "owner/skills status by tool" });
+
+      fireEvent.click(screen.getByRole("button", { name: "Tool: All" }));
+      fireEvent.click(screen.getByRole("option", { name: /^Codex/ }));
+      expect(screen.getByText("1/4 enabled")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Enable 3 from owner/skills in Codex" })).toHaveTextContent("Enable all");
+
+      fireEvent.change(screen.getByRole("searchbox", { name: "Search skills" }), { target: { value: "office" } });
+      expect(screen.getByText("0/2 enabled")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Enable 2 from owner/skills in Codex" }));
+
+      await waitFor(() =>
+        expect(calls("set_skill_targets_bulk")).toEqual([
+          { sourcePaths: [`${LIB}/docx`, `${LIB}/pdf`], targetId: "codex", enabled: true },
+        ]),
+      );
+      expect(await screen.findByText("Enabled 2 in Codex.")).toBeInTheDocument();
+    });
+
+    it("counts a same-named folder found while enabling as skipped, and never replaces it", async () => {
+      mockBackend(
+        {
+          set_skill_targets_bulk: (args) => ({
+            succeeded: [(args?.sourcePaths as string[])[0]],
+            failed: [
+              {
+                sourcePath: (args?.sourcePaths as string[])[1],
+                error: "Codex already has a skill named pdf with different content.",
+              },
+            ],
+          }),
+        },
+        [review, member("docx"), member("pdf")],
+      );
+      render(<App />);
+
+      fireEvent.click(await screen.findByRole("button", { name: "Enable 2 from owner/skills in Codex" }));
+
+      expect(
+        await screen.findByText("Enabled 1 in Codex; skipped 1: pdf: Codex already has a different version."),
+      ).toBeInTheDocument();
+      expect(calls("set_skill_target_enabled")).toHaveLength(0);
+      expect(screen.queryByRole("button", { name: /Enable anyway/ })).not.toBeInTheDocument();
+    });
+  });
+
+  it("reports a skill sets file it can't read instead of showing no sets", async () => {
+    mockBackend({
+      list_skill_sets: () => {
+        throw "skill-sets.json could not be read (trailing comma at line 1 column 60). Fix or move the file, then try again.";
+      },
+    });
+    render(<App />);
+
+    expect(
+      await screen.findByText(
+        "That didn't work: skill-sets.json could not be read (trailing comma at line 1 column 60). Fix or move the file, then try again.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("creates a skill set, switches it in one click, edits and deletes it", async () => {
+    let sets: Array<{ id: string; name: string; skills: string[] }> = [];
+    mockBackend({
+      list_skill_sets: () => sets,
+      save_skill_set: (args) => {
+        const saved = { id: (args?.id as string | null) ?? "set-1", name: args?.name as string, skills: args?.skills as string[] };
+        sets = [...sets.filter((set) => set.id !== saved.id), saved];
+        return saved;
+      },
+      delete_skill_set: (args) => {
+        sets = sets.filter((set) => set.id !== args?.id);
+      },
+      set_skill_targets_bulk: (args) => ({ succeeded: args?.sourcePaths, failed: [] }),
+    });
+    await renderApp();
+    expect(screen.queryByRole("heading", { name: "My sets" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "New set" }));
+    expect(screen.getByRole("heading", { name: "New set" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save set" }));
+    expect(screen.getByText("Enter a set name.")).toBeInTheDocument();
+    expect(screen.getByText("Select at least one skill.")).toBeInTheDocument();
+    expect(calls("save_skill_set")).toHaveLength(0);
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: " Daily " } });
+    fireEvent.click(screen.getByRole("checkbox", { name: /^code-review/ }));
+    fireEvent.change(screen.getByRole("searchbox", { name: "Filter skills" }), { target: { value: "safety" } });
+    expect(screen.queryByRole("checkbox", { name: /^code-review/ })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("checkbox", { name: /^agent-tool-safety/ }));
+    expect(screen.getByText("· 2 selected")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save set" }));
+
+    await waitFor(() =>
+      expect(calls("save_skill_set")).toEqual([{ id: null, name: "Daily", skills: ["agent-tool-safety", "code-review"] }]),
+    );
+    expect(await screen.findByText("Saved set “Daily”.")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "My sets" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Shared library" })).toBeInTheDocument();
+
+    // Both skills are on in Claude Code, one in Codex.
+    const pills = within(screen.getByRole("group", { name: "Daily status by tool" }));
+    expect(pills.getByRole("button", { name: "Disable 2 from Daily in Claude Code" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(pills.getByRole("button", { name: "Enable 1 from Daily in Codex" }));
+    await waitFor(() =>
+      expect(calls("set_skill_targets_bulk")).toEqual([{ sourcePaths: [safety.sourcePath], targetId: "codex", enabled: true }]),
+    );
+
+    // Renaming to another set's name is refused before saving.
+    sets = [...sets, { id: "set-2", name: "Writing", skills: ["code-review"] }];
+    fireEvent.click(screen.getByRole("button", { name: "Edit set Daily" }));
+    expect(screen.getByRole("heading", { name: "Edit set" })).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("Daily");
+    expect(screen.getByRole("checkbox", { name: /^code-review/ })).toBeChecked();
+    fireEvent.click(screen.getByRole("checkbox", { name: /^agent-tool-safety/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Save set" }));
+    await waitFor(() =>
+      expect(calls("save_skill_set")[1]).toEqual({ id: "set-1", name: "Daily", skills: ["code-review"] }),
+    );
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "Edit set Writing" })).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Edit set Daily" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "writing" } });
+    expect(screen.getByText("A set with this name already exists.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save set" }));
+    expect(calls("save_skill_set")).toHaveLength(2);
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete set" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm delete (keeps skills)" }));
+    await waitFor(() => expect(calls("delete_skill_set")).toEqual([{ id: "set-1" }]));
+    expect(await screen.findByText("Deleted set “Daily”. Its skills were kept.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit set Daily" })).not.toBeInTheDocument();
   });
 
   it("adds every tool-folder skill to the shared library with one confirmed button", async () => {

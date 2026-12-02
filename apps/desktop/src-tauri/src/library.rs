@@ -84,10 +84,7 @@ pub fn import_skill_to_library_with_root(
 /// Record a library skill's origin in its source marker (never copied to tools
 /// or into a .skillpack).
 pub(crate) fn write_origin_marker(skill_dir: &Path, origin: &serde_json::Value) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(origin)
-        .map_err(|error| format!("Could not serialize origin: {error}"))?;
-    fs::write(skill_dir.join(SOURCE_MARKER_FILE), json)
-        .map_err(|error| format!("Could not record where the skill came from: {error}"))
+    crate::fs_ops::write_json_store(&skill_dir.join(SOURCE_MARKER_FILE), origin)
 }
 
 pub(crate) fn unique_destination(library_root: &Path, skill_name: &str) -> PathBuf {

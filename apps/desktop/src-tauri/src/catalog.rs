@@ -84,13 +84,9 @@ pub fn forget_cache() {
     }
 }
 
+/// The cache is rebuilt from GitHub each time, so it is replaced whole.
 fn save_cache(data_root: &Path, catalog: &GithubCatalog) -> Result<(), String> {
-    fs::create_dir_all(data_root).map_err(|error| format!("Could not create the data root: {error}"))?;
-    let json = serde_json::to_string_pretty(catalog)
-        .map_err(|error| format!("Could not serialize the GitHub list: {error}"))?;
-    let partial = data_root.join(format!("{CATALOG_FILE}.partial"));
-    fs::write(&partial, json).map_err(|error| format!("Could not save the GitHub list: {error}"))?;
-    fs::rename(&partial, catalog_path(data_root)).map_err(|error| format!("Could not save the GitHub list: {error}"))
+    crate::fs_ops::write_json_store(&catalog_path(data_root), catalog)
 }
 
 /// The cached list, or (with `refresh`) a fresh one from GitHub.

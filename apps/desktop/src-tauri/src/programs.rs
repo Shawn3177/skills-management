@@ -7,11 +7,10 @@
 //!
 //! `<data root>/program-updates.json`: `{ "<skill folder>": ["exe", "arg", …] }`.
 
-use crate::fs_ops::default_data_root;
+use crate::fs_ops::{default_data_root, read_json_store, update_json_store};
 use crate::targets;
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -59,7 +58,7 @@ pub struct ProgramRunResult {
 }
 
 pub fn list_program_updates() -> Result<Vec<ProgramUpdate>, String> {
-    Ok(list_with_root(&default_data_root()?))
+    list_with_root(&default_data_root()?)
 }
 
 /// Update `skill_name` by running `command` from now on. A shared-library copy
@@ -75,23 +74,21 @@ pub fn set_program_update(skill_name: String, command: String) -> Result<SetProg
 }
 
 pub fn remove_program_update(skill_name: String) -> Result<(), String> {
-    let data_root = default_data_root()?;
-    let mut programs = load(&data_root);
-    if programs.remove(&skill_name).is_some() {
-        save(&data_root, &programs)?;
-    }
-    Ok(())
+    update_json_store(&programs_path(&default_data_root()?), |programs: &mut Programs| {
+        programs.remove(&skill_name);
+        Ok(())
+    })
 }
 
 pub fn run_program_update(skill_name: String) -> Result<ProgramRunResult, String> {
     run_with_root(&default_data_root()?, &skill_name, RUN_TIMEOUT)
 }
 
-fn list_with_root(data_root: &Path) -> Vec<ProgramUpdate> {
-    load(data_root)
+fn list_with_root(data_root: &Path) -> Result<Vec<ProgramUpdate>, String> {
+    Ok(read_json_store::<Programs>(&programs_path(data_root))?
         .into_iter()
         .map(|(skill_name, argv)| ProgramUpdate { skill_name, command: join_command(&argv) })
-        .collect()
+        .collect())
 }
 
 fn set_with_roots(
@@ -104,6 +101,8 @@ fn set_with_roots(
         return Err(format!("'{skill_name}' is not a skill folder name."));
     }
     let argv = split_command(command)?;
+    // Check the saved commands can be read before the library copy goes.
+    read_json_store::<Programs>(&programs_path(data_root))?;
 
     let library = data_root.join("library").join(skill_name);
     let (removed_from_library, removed_from) = if library.is_dir() {
@@ -113,9 +112,10 @@ fn set_with_roots(
         (false, Vec::new())
     };
 
-    let mut programs = load(data_root);
-    programs.insert(skill_name.to_string(), argv.clone());
-    save(data_root, &programs)?;
+    update_json_store(&programs_path(data_root), |programs: &mut Programs| {
+        programs.insert(skill_name.to_string(), argv.clone());
+        Ok(())
+    })?;
     Ok(SetProgramUpdateResult {
         program: ProgramUpdate { skill_name: skill_name.to_string(), command: join_command(&argv) },
         removed_from_library,
@@ -124,7 +124,7 @@ fn set_with_roots(
 }
 
 fn run_with_root(data_root: &Path, skill_name: &str, timeout: Duration) -> Result<ProgramRunResult, String> {
-    let argv = load(data_root)
+    let argv = read_json_store::<Programs>(&programs_path(data_root))?
         .remove(skill_name)
         .ok_or_else(|| format!("No update command is set for '{skill_name}'."))?;
     let command = join_command(&argv);
@@ -255,27 +255,15 @@ fn last_lines(text: &str, lines: usize) -> String {
     if joined.is_empty() { "no output.".to_string() } else { tail(&joined, 800) }
 }
 
-fn load(data_root: &Path) -> Programs {
-    fs::read_to_string(data_root.join(PROGRAMS_FILE))
-        .ok()
-        .and_then(|contents| serde_json::from_str(&contents).ok())
-        .unwrap_or_default()
-}
-
-fn save(data_root: &Path, programs: &Programs) -> Result<(), String> {
-    fs::create_dir_all(data_root).map_err(|error| format!("Could not create the data root: {error}"))?;
-    let json = serde_json::to_string_pretty(programs)
-        .map_err(|error| format!("Could not serialize update commands: {error}"))?;
-    // Write a sibling file first so a crash never leaves a half-written store.
-    let partial = data_root.join(format!("{PROGRAMS_FILE}.partial"));
-    fs::write(&partial, json).map_err(|error| format!("Could not save update commands: {error}"))?;
-    fs::rename(&partial, data_root.join(PROGRAMS_FILE)).map_err(|error| format!("Could not save update commands: {error}"))
+fn programs_path(data_root: &Path) -> PathBuf {
+    data_root.join(PROGRAMS_FILE)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fs_ops::test_temp_dir as unique_temp_dir;
+    use std::fs;
 
     #[test]
     fn splits_commands_with_quoted_paths() {
@@ -314,14 +302,14 @@ mod tests {
         assert_eq!(fs::read_to_string(other.join("SKILL.md")).unwrap(), "mine");
         assert!(fs::read_dir(data_root.join("trash")).unwrap().count() >= 2, "both copies went to the trash");
         assert_eq!(
-            list_with_root(&data_root),
+            list_with_root(&data_root).unwrap(),
             [ProgramUpdate { skill_name: "agent-reach".to_string(), command: "agent-reach update".to_string() }]
         );
 
         // A skill only in tool folders is just recorded.
         let second = set_with_roots(&data_root, &roots, "codegraph", "codegraph upgrade").unwrap();
         assert!(!second.removed_from_library);
-        assert_eq!(list_with_root(&data_root).len(), 2);
+        assert_eq!(list_with_root(&data_root).unwrap().len(), 2);
         assert!(set_with_roots(&data_root, &roots, "../x", "x update").is_err());
         let _ = fs::remove_dir_all(&data_root);
     }
@@ -340,7 +328,7 @@ mod tests {
         let data_root = unique_temp_dir(prefix);
         let mut programs = Programs::new();
         programs.insert("tool".to_string(), argv);
-        save(&data_root, &programs).unwrap();
+        crate::fs_ops::write_json_store(&programs_path(&data_root), &programs).unwrap();
         data_root
     }
 

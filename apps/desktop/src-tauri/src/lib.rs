@@ -13,6 +13,7 @@ mod pack;
 mod programs;
 mod scanner;
 mod series;
+mod sets;
 mod snapshot;
 mod targets;
 mod trash;
@@ -317,6 +318,21 @@ async fn remove_program_update(skill_name: String) -> Result<(), String> {
     run_write(move || programs::remove_program_update(skill_name)).await
 }
 
+#[tauri::command]
+async fn list_skill_sets() -> Result<Vec<sets::SkillSet>, String> {
+    run_blocking(sets::list_skill_sets).await
+}
+
+#[tauri::command]
+async fn save_skill_set(id: Option<String>, name: String, skills: Vec<String>) -> Result<sets::SkillSet, String> {
+    run_write(move || sets::save_skill_set(id, name, skills)).await
+}
+
+#[tauri::command]
+async fn delete_skill_set(id: String) -> Result<(), String> {
+    run_write(move || sets::delete_skill_set(id)).await
+}
+
 /// Not under the write lock: the program can take minutes and only writes its
 /// own folders.
 #[tauri::command]
@@ -368,7 +384,10 @@ pub fn run() {
             list_program_updates,
             set_program_update,
             remove_program_update,
-            run_program_update
+            run_program_update,
+            list_skill_sets,
+            save_skill_set,
+            delete_skill_set
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

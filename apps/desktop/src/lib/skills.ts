@@ -246,6 +246,21 @@ export function enabledCount(library: SkillRecord[], toolId: ToolId): number {
   return library.filter((record) => isEnabledIn(record, toolId)).length;
 }
 
+/**
+ * How many of a group's skills a tool has, out of the ones it can have: a
+ * broken skill, or one with the user's own folder in the way, is left out.
+ */
+export function groupToolState(skills: SkillRecord[], toolId: ToolId): { enabled: number; total: number } {
+  const usable = skills.filter((skill) => skill.health !== "broken" && !hasConflictIn(skill, toolId));
+  return { enabled: usable.filter((skill) => isEnabledIn(skill, toolId)).length, total: usable.length };
+}
+
+/** The library skills a set lists (by folder name), in library order. */
+export function setMembers(set: { skills: string[] }, records: SkillRecord[]): SkillRecord[] {
+  const folders = new Set(set.skills.map((folder) => folder.toLowerCase()));
+  return records.filter((record) => folders.has(folderName(record.sourcePath).toLowerCase()));
+}
+
 export function filterSkills(records: SkillRecord[], query: string): SkillRecord[] {
   const normalized = query.trim().toLowerCase();
 

@@ -691,7 +691,7 @@ pub fn check_skill_updates_with_root(data_root: &Path) -> Result<Vec<SkillUpdate
     let library_root = data_root.join("library");
     let mut sources: Vec<(PathBuf, GithubSource)> = Vec::new();
     let mut detected: Vec<(PathBuf, String)> = Vec::new();
-    let links = series::load_links(data_root);
+    let links = series::read_links(data_root)?;
     if library_root.is_dir() {
         let entries = fs::read_dir(&library_root)
             .map_err(|error| format!("Could not read the shared library: {error}"))?;
@@ -1574,7 +1574,7 @@ fn update_from_detected_source(
     data_root: &Path,
     target_profiles: &[(String, String, PathBuf)],
 ) -> Result<UpdateResult, String> {
-    let url = detected_source_url(library_path, &series::load_links(data_root))
+    let url = detected_source_url(library_path, &series::read_links(data_root)?)
         .ok_or_else(|| "This skill has no GitHub source to update from.".to_string())?;
     let parsed = parse_github_url(&url)?;
     let agent = build_agent()?;
@@ -1850,10 +1850,7 @@ fn classify_ureq_error(error: ureq::Error) -> GithubError {
 }
 
 fn write_source_file(library_path: &Path, source: &GithubSource) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(source)
-        .map_err(|error| format!("Could not serialize source metadata: {error}"))?;
-    fs::write(library_path.join(SOURCE_MARKER_FILE), json)
-        .map_err(|error| format!("Could not write source metadata: {error}"))
+    crate::fs_ops::write_json_store(&library_path.join(SOURCE_MARKER_FILE), source)
 }
 
 pub(crate) fn canonical_url(owner: &str, repo: &str, git_ref: &str, subdir: &str) -> String {
@@ -2489,6 +2486,12 @@ mod tests {
 
         let results = check_skill_updates_with_root(&data_root).unwrap();
         assert!(results.is_empty());
+
+        // Links that can't be read would change where skills update from: say so instead.
+        fs::write(data_root.join("series.json"), "{ \"links\": { }, }").unwrap();
+        assert!(check_skill_updates_with_root(&data_root).unwrap_err().contains("series.json could not be read"));
+        let target_profiles: Vec<(String, String, PathBuf)> = Vec::new();
+        assert!(update_from_detected_source(&plain, &data_root, &target_profiles).is_err());
 
         fs::remove_dir_all(&data_root).unwrap();
     }
