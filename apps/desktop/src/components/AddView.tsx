@@ -43,8 +43,8 @@ export function AddView(props: Props) {
   const [marketPicked, setMarketPicked] = useState<Map<string, MarketSkill>>(new Map());
   const [checkingRisk, setCheckingRisk] = useState(false);
   const [riskQuestion, setRiskQuestion] = useState<RiskQuestion | null>(null);
-  // Bumped whenever the picks or the source change or the page closes, so a
-  // scan check that finishes afterwards neither asks nor adds anything.
+  // Bumped whenever the picks, the source or the tools to enable change, or the
+  // page closes, so a scan check that finishes afterwards neither asks nor adds.
   const pickRound = useRef(0);
   useEffect(
     () => () => {
@@ -351,7 +351,10 @@ export function AddView(props: Props) {
                 <Chip
                   key={tool.id}
                   pressed={enableIn.has(tool.id)}
-                  onClick={() => setEnableIn((current) => toggleSet(current, tool.id))}
+                  onClick={() => {
+                    setEnableIn((current) => toggleSet(current, tool.id));
+                    pickRound.current += 1;
+                  }}
                 >
                   {enableIn.has(tool.id) ? `✓ ${tool.name}` : tool.name}
                 </Chip>

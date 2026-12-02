@@ -1483,6 +1483,29 @@ describe("App", () => {
     expect(calls("import_market_skills")).toEqual([]);
   });
 
+  it("drops a scan check when the tools to enable change while it runs", async () => {
+    let finish: (audits: unknown) => void = () => {};
+    mockBackend({
+      market_leaderboard: () => [marketSkill("good/repo", "helper", 5)],
+      market_audits: () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    });
+    await renderApp();
+
+    fireEvent.click(screen.getByRole("button", { name: "Add skill" }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Select helper" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add 1 skills" }));
+    await waitFor(() => expect(calls("market_audits")).toHaveLength(1));
+    // Claude Code unticked after the check started: the old choice must not be used.
+    fireEvent.click(screen.getByRole("button", { name: "✓ Claude Code" }));
+    finish([{ provider: "Socket", status: "pass", summary: "", riskLevel: null, auditedAt: null }]);
+
+    expect(await screen.findByRole("button", { name: "Add 1 skills" })).toBeEnabled();
+    expect(calls("import_market_skills")).toEqual([]);
+  });
+
   it("searches skills.sh and explains empty results and errors", async () => {
     let offline = true;
     mockBackend({
