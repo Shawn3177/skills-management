@@ -301,10 +301,17 @@ fn folder_name(library_skill_dir: &Path) -> String {
 /// library folder -> tool id -> choice. Only tools the user switched appear.
 type Prefs = BTreeMap<String, BTreeMap<String, VariantChoice>>;
 
-/// For reading choices only: an unreadable file reads as no choices (saving
-/// one then fails instead of replacing the file).
+/// For showing choices: an unreadable file reads as no choices. Installing
+/// checks `check_choices_readable` first, and saving one fails instead of
+/// replacing the file.
 fn load_prefs(data_root: &Path) -> Prefs {
     crate::fs_ops::read_json_store(&data_root.join(PREFS_FILE)).unwrap_or_default()
+}
+
+/// Fails when the saved version choices can't be read, so a skill is never
+/// installed by a guessed choice.
+pub fn check_choices_readable(data_root: &Path) -> Result<(), String> {
+    crate::fs_ops::read_json_store::<Prefs>(&data_root.join(PREFS_FILE)).map(|_| ())
 }
 
 fn choice_in(prefs: &Prefs, folder: &str, target_id: &str) -> VariantChoice {
@@ -550,6 +557,19 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(fs::read_to_string(&claude_copy).unwrap(), "claude version");
         assert_eq!(list(&library_skill)[0].choice, VariantChoice::Variant);
+
+        // Unreadable choices: no copy is installed or refreshed by a guess.
+        let prefs_path = data_root.join(PREFS_FILE);
+        fs::write(&prefs_path, r#"{"dev":{"claude-code":"default"},}"#).unwrap();
+        let (refreshed, failed) =
+            crate::targets::refresh_managed_copies(&library_skill, &data_root, &[("claude-code", claude_root.clone())]);
+        assert!(refreshed.is_empty() && failed == ["Claude Code"]);
+        assert_eq!(fs::read_to_string(&claude_copy).unwrap(), "claude version", "the copy stays as it was");
+        let other_root = data_root.join("other-root");
+        assert!(crate::targets::set_skill_target_enabled_with_root(&library_skill, "claude-code", true, &data_root, &other_root)
+            .is_err());
+        assert!(!other_root.join("dev").exists());
+        fs::write(&prefs_path, "{}").unwrap();
 
         // A tool with no version of its own has nothing to choose, and an
         // unenabled tool just remembers the choice.

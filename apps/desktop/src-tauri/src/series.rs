@@ -42,7 +42,7 @@ fn series_path(data_root: &Path) -> PathBuf {
     data_root.join(SERIES_FILE)
 }
 
-/// For reading only: an unreadable file reads as no links (changing links
+/// For showing only: an unreadable file reads as no links (changing links
 /// then fails instead of replacing the file).
 fn load_file(data_root: &Path) -> SeriesFile {
     crate::fs_ops::read_json_store(&series_path(data_root)).unwrap_or_default()
@@ -50,6 +50,12 @@ fn load_file(data_root: &Path) -> SeriesFile {
 
 pub fn load_links(data_root: &Path) -> SeriesLinks {
     load_file(data_root).links
+}
+
+/// The links, or an error when the file can't be read: for deciding where a
+/// skill is updated from.
+pub fn read_links(data_root: &Path) -> Result<SeriesLinks, String> {
+    crate::fs_ops::read_json_store::<SeriesFile>(&series_path(data_root)).map(|file| file.links)
 }
 
 pub fn load_default_links() -> SeriesLinks {

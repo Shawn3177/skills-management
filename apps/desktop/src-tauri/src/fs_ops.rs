@@ -251,12 +251,14 @@ pub(crate) fn copy_skill_dir(source: &Path, destination: &Path) -> Result<(), St
 
 /// A JSON file the app keeps under its data root (skill sets, update commands,
 /// linked repositories, …). A missing file is the empty default; one that
-/// can't be read or parsed is an error, never an empty store. Read-only
-/// callers may fall back with `unwrap_or_default()`; anything that saves goes
-/// through `update_json_store`, so it can't replace data it failed to read.
+/// can't be read or parsed is an error, never an empty store. Callers that
+/// only show what's stored may fall back with `unwrap_or_default()`; anything
+/// that saves, or decides what to install from it, uses the error, and saves
+/// go through `update_json_store`, so they can't replace data that failed to read.
 pub(crate) fn read_json_store<T: DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
     match fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|error| {
+        // Windows PowerShell 5.1 saves UTF-8 with a byte order mark, which JSON parsers reject.
+        Ok(text) => serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|error| {
             format!("{} could not be read ({error}). Fix or move the file, then try again.", path.display())
         }),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(T::default()),
@@ -344,12 +346,17 @@ mod tests {
         fs::write(&path, "{}").unwrap();
         assert!(update_json_store(&path, |_: &mut Store| Err::<(), _>("no".to_string())).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
+
+        // A file saved by Windows PowerShell starts with a byte order mark.
+        fs::write(&path, "\u{feff}{ \"b\": \"2\" }").unwrap();
+        assert_eq!(read_json_store::<Store>(&path).unwrap()["b"], "2");
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// A store saved by hand tends to come with a lenient load that reads an
-    /// unreadable file as empty, which the save then writes over. Stores are
-    /// saved through `update_json_store` / `write_json_store` instead. pack.rs
+    /// A JSON file saved by hand tends to come with a lenient load that reads
+    /// an unreadable file as empty, which the save then writes over. JSON files
+    /// are saved through `update_json_store` / `write_json_store` instead, so
+    /// nothing else serializes JSON or builds its own temporary copy. pack.rs
     /// is exempt: it writes a package to a path the user chose, not a store.
     #[test]
     fn json_stores_are_saved_only_through_fs_ops() {
@@ -362,10 +369,12 @@ mod tests {
             }
             let code = fs::read_to_string(&path).unwrap();
             let code = code.split("#[cfg(test)]").next().unwrap_or_default();
-            assert!(
-                !code.contains(".partial\"") && !code.contains(".tmp\""),
-                "{name} saves a file through its own temporary copy; use fs_ops::update_json_store (or write_json_store for a file rebuilt from scratch)"
-            );
+            for pattern in [".partial\"", ".tmp\"", "serde_json::to_string", "serde_json::to_vec", "serde_json::to_writer"] {
+                assert!(
+                    !code.contains(pattern),
+                    "{name} writes a JSON file by hand ({pattern}); use fs_ops::update_json_store, or write_json_store for a file rebuilt from scratch"
+                );
+            }
         }
     }
 

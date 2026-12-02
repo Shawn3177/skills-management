@@ -171,6 +171,9 @@ pub fn set_skill_target_enabled_with_options(
 ) -> Result<TargetToggleResult, String> {
     let target = target_profile_with_root(target_id, target_root_override)?;
     let source_canonical = validate_library_source(source_path, data_root)?;
+    if enabled {
+        crate::variants::check_choices_readable(data_root)?;
+    }
     let skill_name = skill_folder_name(source_path);
     let destination = target.root.join(&skill_name);
     // The tool's own version of the skill when it has one; markers still name
@@ -521,11 +524,7 @@ fn write_marker(
         managed_by: "Skills Manage".to_string(),
         created_at_unix_ms: unix_ms(),
     };
-    let contents = serde_json::to_string_pretty(&marker)
-        .map_err(|error| format!("Could not serialize managed marker: {error}"))?;
-
-    fs::write(destination.join(LINK_MARKER_FILE), contents)
-        .map_err(|error| format!("Could not write managed marker: {error}"))
+    crate::fs_ops::write_json_store(&destination.join(LINK_MARKER_FILE), &marker)
 }
 
 fn marker_matches(target_dir: &Path, source_canonical: &Path, target_id: &str) -> bool {
@@ -669,12 +668,18 @@ pub fn refresh_managed_copies(
 ) -> (Vec<String>, Vec<String>) {
     let mut refreshed = Vec::new();
     let mut failed = Vec::new();
+    // Checked before any copy is taken away, as putting it back needs the choices.
+    let choices = crate::variants::check_choices_readable(data_root);
     for (id, root) in target_roots {
         let copy = managed_skill_dir(root, library_path);
         if !(copy.exists() && is_managed_target_copy(&copy, library_path, id)) {
             continue;
         }
         let name = target_name_for(id).unwrap_or(id).to_string();
+        if choices.is_err() {
+            failed.push(name);
+            continue;
+        }
         let result = set_skill_target_enabled_with_root(library_path, id, false, data_root, root)
             .and_then(|_| set_skill_target_enabled_with_root(library_path, id, true, data_root, root));
         match result {
