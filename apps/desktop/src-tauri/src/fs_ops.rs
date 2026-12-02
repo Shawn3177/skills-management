@@ -2,7 +2,9 @@
 //! modules. Consolidated here so the data-root resolution, name sanitization,
 //! and the exclusion list have a single source of truth.
 
+use serde::{de::DeserializeOwned, Serialize};
 use std::fs;
+use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -247,6 +249,52 @@ pub(crate) fn copy_skill_dir(source: &Path, destination: &Path) -> Result<(), St
     })
 }
 
+/// A JSON file the app keeps under its data root (skill sets, update commands,
+/// linked repositories, …). A missing file is the empty default; one that
+/// can't be read or parsed is an error, never an empty store. Read-only
+/// callers may fall back with `unwrap_or_default()`; anything that saves goes
+/// through `update_json_store`, so it can't replace data it failed to read.
+pub(crate) fn read_json_store<T: DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|error| {
+            format!("{} could not be read ({error}). Fix or move the file, then try again.", path.display())
+        }),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(T::default()),
+        Err(error) => Err(format!("Could not read {}: {error}", path.display())),
+    }
+}
+
+/// Read a JSON store, change it and save it back. Nothing is written when the
+/// file can't be read or `change` fails.
+pub(crate) fn update_json_store<T, R>(path: &Path, change: impl FnOnce(&mut T) -> Result<R, String>) -> Result<R, String>
+where
+    T: DeserializeOwned + Serialize + Default,
+{
+    let mut store = read_json_store(path)?;
+    let result = change(&mut store)?;
+    write_json_store(path, &store)?;
+    Ok(result)
+}
+
+/// Replace a JSON file: written beside it and flushed to disk, then renamed
+/// over it, so a crash never leaves half a file. Use `update_json_store` when
+/// the new content depends on the old.
+pub(crate) fn write_json_store<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let name = path.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
+    let fail = |error: String| format!("Could not save {name}: {error}");
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| fail(error.to_string()))?;
+    }
+    let json = serde_json::to_string_pretty(value).map_err(|error| fail(error.to_string()))?;
+    let partial = path.with_file_name(format!("{name}.partial"));
+    let written = fs::File::create(&partial).and_then(|mut file| {
+        file.write_all(json.as_bytes())?;
+        file.sync_all()
+    });
+    written.map_err(|error| fail(error.to_string()))?;
+    fs::rename(&partial, path).map_err(|error| fail(error.to_string()))
+}
+
 /// Unique scratch directory for tests (shared by every module's test suite).
 #[cfg(test)]
 pub(crate) fn test_temp_dir(prefix: &str) -> PathBuf {
@@ -264,6 +312,62 @@ pub(crate) fn test_temp_dir(prefix: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn json_store_never_replaces_a_file_it_could_not_read() {
+        let root = test_temp_dir("json-store");
+        let path = root.join("store.json");
+        type Store = BTreeMap<String, String>;
+
+        // Missing: empty, and the first update creates it.
+        assert_eq!(read_json_store::<Store>(&path).unwrap(), Store::new());
+        update_json_store(&path, |store: &mut Store| {
+            store.insert("a".into(), "1".into());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(read_json_store::<Store>(&path).unwrap()["a"], "1");
+        assert!(!root.join("store.json.partial").exists());
+
+        // Hand-edited into invalid JSON: reading fails and an update writes nothing.
+        fs::write(&path, "{ \"a\": \"1\", }").unwrap();
+        assert!(read_json_store::<Store>(&path).unwrap_err().contains("could not be read"));
+        let update = update_json_store(&path, |store: &mut Store| {
+            store.insert("b".into(), "2".into());
+            Ok(())
+        });
+        assert!(update.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{ \"a\": \"1\", }");
+
+        // A failed change writes nothing either.
+        fs::write(&path, "{}").unwrap();
+        assert!(update_json_store(&path, |_: &mut Store| Err::<(), _>("no".to_string())).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A store saved by hand tends to come with a lenient load that reads an
+    /// unreadable file as empty, which the save then writes over. Stores are
+    /// saved through `update_json_store` / `write_json_store` instead. pack.rs
+    /// is exempt: it writes a package to a path the user chose, not a store.
+    #[test]
+    fn json_stores_are_saved_only_through_fs_ops() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for entry in fs::read_dir(&src).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            if !name.ends_with(".rs") || name == "fs_ops.rs" || name == "pack.rs" {
+                continue;
+            }
+            let code = fs::read_to_string(&path).unwrap();
+            let code = code.split("#[cfg(test)]").next().unwrap_or_default();
+            assert!(
+                !code.contains(".partial\"") && !code.contains(".tmp\""),
+                "{name} saves a file through its own temporary copy; use fs_ops::update_json_store (or write_json_store for a file rebuilt from scratch)"
+            );
+        }
+    }
 
     #[test]
     fn safe_folder_name_keeps_unicode_letters() {

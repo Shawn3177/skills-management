@@ -6,11 +6,11 @@
 //! Members are library folder names: renaming a skill only rewrites its
 //! SKILL.md, so the folder (and the set) stays put. A member removed from the
 //! library is ignored on screen and dropped the next time the set is saved.
+//! A file that can't be read is reported, never replaced.
 
-use crate::fs_ops::default_data_root;
+use crate::fs_ops::{default_data_root, read_json_store, update_json_store};
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SETS_FILE: &str = "skill-sets.json";
@@ -25,7 +25,7 @@ pub struct SkillSet {
 }
 
 pub fn list_skill_sets() -> Result<Vec<SkillSet>, String> {
-    Ok(load(&default_data_root()?))
+    read_json_store(&sets_path(&default_data_root()?))
 }
 
 /// Create a set (`id` None) or replace an existing one's name and members.
@@ -37,14 +37,15 @@ pub fn delete_skill_set(id: String) -> Result<(), String> {
     delete_with_root(&default_data_root()?, &id)
 }
 
+fn sets_path(data_root: &Path) -> PathBuf {
+    data_root.join(SETS_FILE)
+}
+
 fn delete_with_root(data_root: &Path, id: &str) -> Result<(), String> {
-    let mut sets = load(data_root);
-    let before = sets.len();
-    sets.retain(|set| set.id != id);
-    if sets.len() != before {
-        save(data_root, &sets)?;
-    }
-    Ok(())
+    update_json_store(&sets_path(data_root), |sets: &mut Vec<SkillSet>| {
+        sets.retain(|set| set.id != id);
+        Ok(())
+    })
 }
 
 fn save_with_root(data_root: &Path, id: Option<String>, name: &str, skills: Vec<String>) -> Result<SkillSet, String> {
@@ -65,28 +66,27 @@ fn save_with_root(data_root: &Path, id: Option<String>, name: &str, skills: Vec<
         return Err("Pick at least one skill for the set.".to_string());
     }
 
-    let mut sets = load(data_root);
-    if sets.iter().any(|set| Some(&set.id) != id.as_ref() && set.name.eq_ignore_ascii_case(name)) {
-        return Err(format!("A set named '{name}' already exists."));
-    }
-    let saved = match id {
-        Some(id) => {
-            let set = sets
-                .iter_mut()
-                .find(|set| set.id == id)
-                .ok_or_else(|| "That set no longer exists.".to_string())?;
-            set.name = name.to_string();
-            set.skills = members;
-            set.clone()
+    update_json_store(&sets_path(data_root), |sets: &mut Vec<SkillSet>| {
+        if sets.iter().any(|set| Some(&set.id) != id.as_ref() && set.name.eq_ignore_ascii_case(name)) {
+            return Err(format!("A set named '{name}' already exists."));
         }
-        None => {
-            let set = SkillSet { id: new_id(&sets), name: name.to_string(), skills: members };
-            sets.push(set.clone());
-            set
+        match id {
+            Some(id) => {
+                let set = sets
+                    .iter_mut()
+                    .find(|set| set.id == id)
+                    .ok_or_else(|| "That set no longer exists.".to_string())?;
+                set.name = name.to_string();
+                set.skills = members;
+                Ok(set.clone())
+            }
+            None => {
+                let set = SkillSet { id: new_id(sets), name: name.to_string(), skills: members };
+                sets.push(set.clone());
+                Ok(set)
+            }
         }
-    };
-    save(data_root, &sets)?;
-    Ok(saved)
+    })
 }
 
 fn new_id(sets: &[SkillSet]) -> String {
@@ -100,29 +100,18 @@ fn new_id(sets: &[SkillSet]) -> String {
     id
 }
 
-fn load(data_root: &Path) -> Vec<SkillSet> {
-    fs::read_to_string(data_root.join(SETS_FILE))
-        .ok()
-        .and_then(|contents| serde_json::from_str(&contents).ok())
-        .unwrap_or_default()
-}
-
-fn save(data_root: &Path, sets: &[SkillSet]) -> Result<(), String> {
-    fs::create_dir_all(data_root).map_err(|error| format!("Could not create the data root: {error}"))?;
-    let json = serde_json::to_string_pretty(sets).map_err(|error| format!("Could not serialize skill sets: {error}"))?;
-    // Write a sibling file first so a crash never leaves a half-written store.
-    let partial = data_root.join(format!("{SETS_FILE}.partial"));
-    fs::write(&partial, json).map_err(|error| format!("Could not save skill sets: {error}"))?;
-    fs::rename(&partial, data_root.join(SETS_FILE)).map_err(|error| format!("Could not save skill sets: {error}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fs_ops::test_temp_dir as unique_temp_dir;
+    use std::fs;
 
     fn names(skills: &[&str]) -> Vec<String> {
         skills.iter().map(|skill| skill.to_string()).collect()
+    }
+
+    fn load(data_root: &Path) -> Vec<SkillSet> {
+        read_json_store(&sets_path(data_root)).unwrap()
     }
 
     #[test]
@@ -157,6 +146,20 @@ mod tests {
         // Keeping its own name while editing is fine.
         assert!(save_with_root(&data_root, Some(first.id), "Frontend", names(&["react", "css"])).is_ok());
         assert_eq!(load(&data_root).len(), 1);
+        let _ = fs::remove_dir_all(&data_root);
+    }
+
+    #[test]
+    fn never_replaces_a_sets_file_it_cannot_read() {
+        let data_root = unique_temp_dir("sets-corrupt");
+        fs::create_dir_all(&data_root).unwrap();
+        let broken = "[{ \"id\": \"set-1\", \"name\": \"Daily\", \"skills\": [\"docs\"] },]";
+        fs::write(sets_path(&data_root), broken).unwrap();
+
+        assert!(read_json_store::<Vec<SkillSet>>(&sets_path(&data_root)).is_err());
+        assert!(save_with_root(&data_root, None, "Writing", names(&["docs"])).is_err());
+        assert!(delete_with_root(&data_root, "set-1").is_err());
+        assert_eq!(fs::read_to_string(sets_path(&data_root)).unwrap(), broken);
         let _ = fs::remove_dir_all(&data_root);
     }
 }

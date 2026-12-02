@@ -230,9 +230,10 @@ fn acknowledge_skill_compat_with_root(
         .skill_md_blob
         .clone()
         .ok_or_else(|| "SKILL.md could not be read.".to_string())?;
-    let mut acks = load_acks(data_root);
-    acks.entry(folder_name(&skill_dir)).or_default().insert(target_id.to_string(), blob);
-    save_acks(data_root, &acks)?;
+    crate::fs_ops::update_json_store(&data_root.join(ACKS_FILE), |acks: &mut Acks| {
+        acks.entry(folder_name(&skill_dir)).or_default().insert(target_id.to_string(), blob);
+        Ok(())
+    })?;
     Ok(inspection.report(target_id, target_name, true))
 }
 
@@ -293,20 +294,10 @@ fn folder_name(skill_dir: &Path) -> String {
 
 type Acks = BTreeMap<String, BTreeMap<String, String>>;
 
+/// For showing only: an unreadable file reads as no confirmations (saving one
+/// then fails instead of replacing the file).
 fn load_acks(data_root: &Path) -> Acks {
-    fs::read_to_string(data_root.join(ACKS_FILE))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
-}
-
-fn save_acks(data_root: &Path, acks: &Acks) -> Result<(), String> {
-    fs::create_dir_all(data_root).map_err(|error| format!("Could not create the data folder: {error}"))?;
-    let text = serde_json::to_string_pretty(acks).map_err(|error| error.to_string())?;
-    // Write beside the file, then swap, so a crash never leaves half a file.
-    let staging = data_root.join(format!("{ACKS_FILE}.tmp"));
-    fs::write(&staging, text).map_err(|error| format!("Could not save the confirmation: {error}"))?;
-    fs::rename(&staging, data_root.join(ACKS_FILE)).map_err(|error| format!("Could not save the confirmation: {error}"))
+    crate::fs_ops::read_json_store(&data_root.join(ACKS_FILE)).unwrap_or_default()
 }
 
 fn is_acknowledged(acks: &Acks, skill_dir: &Path, target_id: &str, inspection: &Inspection) -> bool {

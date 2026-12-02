@@ -301,21 +301,10 @@ fn folder_name(library_skill_dir: &Path) -> String {
 /// library folder -> tool id -> choice. Only tools the user switched appear.
 type Prefs = BTreeMap<String, BTreeMap<String, VariantChoice>>;
 
+/// For reading choices only: an unreadable file reads as no choices (saving
+/// one then fails instead of replacing the file).
 fn load_prefs(data_root: &Path) -> Prefs {
-    fs::read_to_string(data_root.join(PREFS_FILE))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
-}
-
-fn save_prefs(data_root: &Path, prefs: &Prefs) -> Result<(), String> {
-    fs::create_dir_all(data_root).map_err(|error| format!("Could not create the data folder: {error}"))?;
-    let text = serde_json::to_string_pretty(prefs).map_err(|error| error.to_string())?;
-    // Write beside the file, then swap, so a crash never leaves half a file.
-    let staging = data_root.join(format!("{PREFS_FILE}.tmp"));
-    fs::write(&staging, text).map_err(|error| format!("Could not save the version choice: {error}"))?;
-    fs::rename(&staging, data_root.join(PREFS_FILE))
-        .map_err(|error| format!("Could not save the version choice: {error}"))
+    crate::fs_ops::read_json_store(&data_root.join(PREFS_FILE)).unwrap_or_default()
 }
 
 fn choice_in(prefs: &Prefs, folder: &str, target_id: &str) -> VariantChoice {
@@ -333,19 +322,23 @@ fn choice_for(library_skill_dir: &Path, target_id: &str) -> VariantChoice {
 }
 
 fn save_choice(data_root: &Path, folder: &str, target_id: &str, choice: VariantChoice) -> Result<(), String> {
-    let mut prefs = load_prefs(data_root);
-    prefs.entry(folder.to_string()).or_default().insert(target_id.to_string(), choice);
-    save_prefs(data_root, &prefs)
+    crate::fs_ops::update_json_store(&data_root.join(PREFS_FILE), |prefs: &mut Prefs| {
+        prefs.entry(folder.to_string()).or_default().insert(target_id.to_string(), choice);
+        Ok(())
+    })
 }
 
 /// Drop a skill's choices when it leaves the library, so a later skill with
 /// the same folder name starts fresh.
 pub fn forget_choices(data_root: &Path, library_folder: &str) -> Result<(), String> {
-    let mut prefs = load_prefs(data_root);
-    if prefs.remove(library_folder).is_none() {
+    let path = data_root.join(PREFS_FILE);
+    if !crate::fs_ops::read_json_store::<Prefs>(&path)?.contains_key(library_folder) {
         return Ok(());
     }
-    save_prefs(data_root, &prefs)
+    crate::fs_ops::update_json_store(&path, |prefs: &mut Prefs| {
+        prefs.remove(library_folder);
+        Ok(())
+    })
 }
 
 pub fn set_variant_choice(

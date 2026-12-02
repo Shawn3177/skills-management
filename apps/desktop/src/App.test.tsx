@@ -505,7 +505,7 @@ describe("App", () => {
       // Broken skills and the user's own folders are not counted.
       const claude = pills.getByRole("button", { name: "Enable 2 from owner/skills in Claude Code" });
       expect(claude).toHaveAttribute("aria-pressed", "mixed");
-      expect(claude).toHaveAttribute("title", "Claude Code: 1/3 enabled · 2 more need individual handling · click to enable 2");
+      expect(claude).toHaveAttribute("title", "Claude Code: 1/3 enabled · 2 left out, to handle individually · click to enable 2");
       expect(pills.getByRole("button", { name: "Enable 3 from owner/skills in Codex" })).toHaveAttribute(
         "aria-pressed",
         "mixed",
@@ -523,7 +523,8 @@ describe("App", () => {
       );
       expect(
         await screen.findByText(
-          "Enabled 1 in Claude Code; skipped 3: pdf: Claude Code already has a different version (handle individually); xlsx: missing files; slides: may not work with Claude Code.",
+          // Skipped counts only what the click meant to switch; the rest were left out from the start.
+          "Enabled 1 in Claude Code; skipped 1: slides: may not work with Claude Code. 2 left out, to handle individually: pdf: Claude Code already has a different version; xlsx: missing files.",
         ),
       ).toBeInTheDocument();
       expect(calls("set_skill_target_enabled")).toHaveLength(0);
@@ -536,8 +537,9 @@ describe("App", () => {
       );
     });
 
-    it("disables a group that is fully on, and reports the ones that failed", async () => {
-      const on = (name: string) => member(name, { targets: targets(false, true) });
+    it("disables a group that is fully on, and reports the ones that failed or stay on", async () => {
+      const on = (name: string, extra: Record<string, unknown> = {}) =>
+        member(name, { targets: targets(false, true), ...extra });
       mockBackend(
         {
           set_skill_targets_bulk: (args) => ({
@@ -545,7 +547,7 @@ describe("App", () => {
             failed: [{ sourcePath: (args?.sourcePaths as string[])[1], error: "Access is denied." }],
           }),
         },
-        [on("docx"), on("pdf")],
+        [on("docx"), on("pdf"), on("xlsx", { health: "broken" })],
       );
       render(<App />);
 
@@ -563,7 +565,9 @@ describe("App", () => {
         ]),
       );
       expect(
-        await screen.findByText("Disabled 1 in Codex; could not disable 1: pdf failed: Access is denied."),
+        await screen.findByText(
+          "Disabled 1 in Codex; could not disable 1: pdf failed: Access is denied. 1 left out, to handle individually: xlsx: missing files.",
+        ),
       ).toBeInTheDocument();
     });
 
@@ -594,6 +598,47 @@ describe("App", () => {
       );
       expect(await screen.findByText("Enabled 2 in Codex.")).toBeInTheDocument();
     });
+
+    it("counts a same-named folder found while enabling as skipped, and never replaces it", async () => {
+      mockBackend(
+        {
+          set_skill_targets_bulk: (args) => ({
+            succeeded: [(args?.sourcePaths as string[])[0]],
+            failed: [
+              {
+                sourcePath: (args?.sourcePaths as string[])[1],
+                error: "Codex already has a skill named pdf with different content.",
+              },
+            ],
+          }),
+        },
+        [review, member("docx"), member("pdf")],
+      );
+      render(<App />);
+
+      fireEvent.click(await screen.findByRole("button", { name: "Enable 2 from owner/skills in Codex" }));
+
+      expect(
+        await screen.findByText("Enabled 1 in Codex; skipped 1: pdf: Codex already has a different version."),
+      ).toBeInTheDocument();
+      expect(calls("set_skill_target_enabled")).toHaveLength(0);
+      expect(screen.queryByRole("button", { name: /Enable anyway/ })).not.toBeInTheDocument();
+    });
+  });
+
+  it("reports a skill sets file it can't read instead of showing no sets", async () => {
+    mockBackend({
+      list_skill_sets: () => {
+        throw "skill-sets.json could not be read (trailing comma at line 1 column 60). Fix or move the file, then try again.";
+      },
+    });
+    render(<App />);
+
+    expect(
+      await screen.findByText(
+        "That didn't work: skill-sets.json could not be read (trailing comma at line 1 column 60). Fix or move the file, then try again.",
+      ),
+    ).toBeInTheDocument();
   });
 
   it("creates a skill set, switches it in one click, edits and deletes it", async () => {

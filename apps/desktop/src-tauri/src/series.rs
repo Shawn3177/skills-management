@@ -13,7 +13,6 @@
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 const SERIES_FILE: &str = "series.json";
@@ -43,11 +42,10 @@ fn series_path(data_root: &Path) -> PathBuf {
     data_root.join(SERIES_FILE)
 }
 
+/// For reading only: an unreadable file reads as no links (changing links
+/// then fails instead of replacing the file).
 fn load_file(data_root: &Path) -> SeriesFile {
-    fs::read_to_string(series_path(data_root))
-        .ok()
-        .and_then(|contents| serde_json::from_str::<SeriesFile>(&contents).ok())
-        .unwrap_or_default()
+    crate::fs_ops::read_json_store(&series_path(data_root)).unwrap_or_default()
 }
 
 pub fn load_links(data_root: &Path) -> SeriesLinks {
@@ -76,15 +74,8 @@ pub fn linked_url(links: &SeriesLinks, folder_name: &str) -> Option<String> {
     links.get(&folder_name.to_lowercase()).cloned()
 }
 
-fn save_file(data_root: &Path, file: &SeriesFile) -> Result<(), String> {
-    fs::create_dir_all(data_root).map_err(|error| format!("Could not create the data root: {error}"))?;
-    let json = serde_json::to_string_pretty(file)
-        .map_err(|error| format!("Could not serialize repository links: {error}"))?;
-    // Write a sibling file first so a crash never leaves a half-written store.
-    let partial = data_root.join(format!("{SERIES_FILE}.partial"));
-    fs::write(&partial, json).map_err(|error| format!("Could not save repository links: {error}"))?;
-    fs::rename(&partial, series_path(data_root))
-        .map_err(|error| format!("Could not save repository links: {error}"))
+fn update_file<R>(data_root: &Path, change: impl FnOnce(&mut SeriesFile) -> R) -> Result<R, String> {
+    crate::fs_ops::update_json_store(&series_path(data_root), |file: &mut SeriesFile| Ok(change(file)))
 }
 
 fn repo_prefix(owner: &str, repo: &str) -> String {
@@ -105,38 +96,37 @@ pub fn replace_repo_links(
 ) -> Result<(), String> {
     let prefix = repo_prefix(owner, repo);
     let repository = format!("{owner}/{repo}");
-    let mut file = load_file(data_root);
-    file.links.retain(|_, url| !belongs_to(url, &prefix));
-    for (folder, url) in entries {
-        file.links.insert(folder.to_lowercase(), url.clone());
-    }
-    if !file.repos.iter().any(|known| known.eq_ignore_ascii_case(&repository)) {
-        file.repos.push(repository);
-    }
-    save_file(data_root, &file)
+    update_file(data_root, |file| {
+        file.links.retain(|_, url| !belongs_to(url, &prefix));
+        for (folder, url) in entries {
+            file.links.insert(folder.to_lowercase(), url.clone());
+        }
+        if !file.repos.iter().any(|known| known.eq_ignore_ascii_case(&repository)) {
+            file.repos.push(repository);
+        }
+    })
 }
 
 /// Point each of `entries` (folder name, URL) at its GitHub folder, keeping
 /// every other link as it is.
 pub fn set_links(data_root: &Path, entries: &[(String, String)]) -> Result<(), String> {
-    let mut file = load_file(data_root);
-    for (folder, url) in entries {
-        file.links.insert(folder.to_lowercase(), url.clone());
-    }
-    save_file(data_root, &file)
+    update_file(data_root, |file| {
+        for (folder, url) in entries {
+            file.links.insert(folder.to_lowercase(), url.clone());
+        }
+    })
 }
 
 /// Forget every link into `owner/repo`. Returns how many were removed.
 pub fn remove_repo_links(data_root: &Path, owner: &str, repo: &str) -> Result<usize, String> {
     let prefix = repo_prefix(owner, repo);
     let repository = format!("{owner}/{repo}");
-    let mut file = load_file(data_root);
-    let before = file.links.len();
-    file.links.retain(|_, url| !belongs_to(url, &prefix));
-    file.repos.retain(|known| !known.eq_ignore_ascii_case(&repository));
-    let removed = before - file.links.len();
-    save_file(data_root, &file)?;
-    Ok(removed)
+    update_file(data_root, |file| {
+        let before = file.links.len();
+        file.links.retain(|_, url| !belongs_to(url, &prefix));
+        file.repos.retain(|known| !known.eq_ignore_ascii_case(&repository));
+        before - file.links.len()
+    })
 }
 
 /// Git's id for a file's content (`sha1("blob <len>\0" + bytes)`), as the
@@ -264,6 +254,7 @@ pub fn skill_folders_in_tree(paths: &[String], subdir: &str, repo: &str) -> Vec<
 mod tests {
     use super::*;
     use crate::fs_ops::test_temp_dir;
+    use std::fs;
 
     #[test]
     fn finds_skill_folders_inside_the_requested_subdir() {
