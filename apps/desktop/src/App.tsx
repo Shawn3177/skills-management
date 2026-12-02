@@ -1002,7 +1002,9 @@ function App() {
       ),
     );
     // Back to the list, unless the user already went elsewhere while it installed.
-    setView((current) => (current.name === "preview" ? { name: "sync" } : current));
+    setView((current) =>
+      current.name === "preview" && current.status.libraryPath === status.libraryPath ? { name: "sync" } : current,
+    );
     setNotice({ kind: "success", text: t("updates.updated", { skill: status.skillName }) });
     await loadSkills();
   }

@@ -336,16 +336,21 @@ fn record_from_label(label: &str) -> Option<TrashRecord> {
 /// trailing dot or space (`...` would be the parent itself) and maps device
 /// names such as `NUL` elsewhere, so those are refused too.
 fn is_plain_folder_name(name: &str) -> bool {
-    const RESERVED: [&str; 22] = [
-        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1",
-        "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
-    ];
-    let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_lowercase();
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_lowercase();
+    // COM0-9 and LPT0-9, superscript digits included.
+    let numbered = |prefix: &str| {
+        stem.strip_prefix(prefix).is_some_and(|rest| {
+            let mut chars = rest.chars();
+            matches!((chars.next(), chars.next()), (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None))
+        })
+    };
     !name.is_empty()
         && !name.ends_with(['.', ' '])
         && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
         && !name.chars().any(char::is_control)
-        && !RESERVED.contains(&stem.as_str())
+        && !["con", "prn", "aux", "nul", "conin$", "conout$"].contains(&stem.as_str())
+        && !numbered("com")
+        && !numbered("lpt")
 }
 
 fn read_entry(path: &Path) -> Option<Entry> {
@@ -401,10 +406,10 @@ fn restorable(entry: &Entry) -> bool {
     kind && entry.content.join("SKILL.md").is_file()
 }
 
-/// When putting the displaced folder back fails too, say where it is.
-fn put_back_or_say(displaced: Option<Trashed>, destination: &Path, error: String) -> String {
+/// When putting the displaced folder back fails too, say how to get it back.
+fn put_back_or_say(displaced: Option<Trashed>, destination: &Path, error: String, how: &str) -> String {
     match displaced.map(|displaced| displaced.put_back(destination)) {
-        Some(Err(_)) => format!("{error} What was there is in the trash; restore it from there."),
+        Some(Err(_)) => format!("{error} {how}"),
         _ => error,
     }
 }
@@ -594,7 +599,8 @@ fn restore_library_skill(
         None
     };
     if let Err(error) = fs::rename(&entry.content, &destination) {
-        return Err(put_back_or_say(displaced, &destination, format!("Could not restore {name}: {error}")));
+        let how = "What was there is in the trash; restore it from there.";
+        return Err(put_back_or_say(displaced, &destination, format!("Could not restore {name}: {error}"), how));
     }
     remove_entry_shell(&entry.path);
 
@@ -632,7 +638,7 @@ fn restore_library_skill(
             let tool = targets::target_name_for(target_id).unwrap_or(target_id).to_string();
             // Something of the same name came into the tool since: leave it,
             // the user can enable the skill there by hand.
-            if root.join(&folder).exists() {
+            if fs::symlink_metadata(root.join(&folder)).is_ok() {
                 failed.push(tool);
                 continue;
             }
@@ -682,7 +688,9 @@ fn restore_tool_folder(
         None
     };
     if let Err(error) = fs::rename(&entry.content, &destination) {
-        return Err(put_back_or_say(displaced, &destination, format!("Could not restore {name}: {error}")));
+        // A managed copy isn't listed in the trash; enabling the skill makes a new one.
+        let how = "Enable the skill in that tool again to get a fresh copy.";
+        return Err(put_back_or_say(displaced, &destination, format!("Could not restore {name}: {error}"), how));
     }
     remove_entry_shell(&entry.path);
     Ok(RestoreResult {
@@ -925,7 +933,10 @@ mod tests {
         for bad in ["...", "x.", "x ", "NUL", "con.md", "Lpt1", "a/b", "a\\b", "c:x", "a*b", ""] {
             assert!(!is_plain_folder_name(bad), "{bad:?}");
         }
-        for good in ["pdf-tools", "foo.bar", "console", "nul-tools", "代码审查"] {
+        for bad in ["COM0", "lpt\u{b9}", "conin$", "CONOUT$.txt"] {
+            assert!(!is_plain_folder_name(bad), "{bad:?}");
+        }
+        for good in ["pdf-tools", "foo.bar", "console", "nul-tools", "com10", "代码审查"] {
             assert!(is_plain_folder_name(good), "{good:?}");
         }
 

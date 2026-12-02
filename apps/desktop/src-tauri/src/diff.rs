@@ -83,7 +83,8 @@ pub fn compare_dirs(old: &Path, new: &Path) -> Result<Vec<FileChange>, String> {
         };
         let too_large =
             old_text.len() > MAX_TEXT_BYTES || new_text.len() > MAX_TEXT_BYTES || shown >= MAX_TOTAL_LINES;
-        let (lines, cut) = if too_large { (Vec::new(), true) } else { line_diff(old_text, new_text) };
+        let room = MAX_LINES.min(MAX_TOTAL_LINES.saturating_sub(shown));
+        let (lines, cut) = if too_large { (Vec::new(), true) } else { line_diff(old_text, new_text, room) };
         shown += lines.len();
         changes.push(FileChange { path: path.clone(), change: change.to_string(), lines, truncated: cut, binary: false });
     }
@@ -136,7 +137,8 @@ fn as_text(bytes: &[u8]) -> Option<&str> {
     (!text.contains('\0')).then(|| text.strip_prefix('\u{feff}').unwrap_or(text))
 }
 
-fn line_diff(old: &str, new: &str) -> (Vec<DiffLine>, bool) {
+/// At most `limit` lines; the flag says some were left out.
+fn line_diff(old: &str, new: &str, limit: usize) -> (Vec<DiffLine>, bool) {
     let diff = TextDiff::configure().timeout(DIFF_TIMEOUT).diff_lines(old, new);
     let mut lines = Vec::new();
     for (index, group) in diff.grouped_ops(CONTEXT).iter().enumerate() {
@@ -145,7 +147,7 @@ fn line_diff(old: &str, new: &str) -> (Vec<DiffLine>, bool) {
         }
         for op in group {
             for change in diff.iter_changes(op) {
-                if lines.len() >= MAX_LINES {
+                if lines.len() >= limit {
                     return (lines, true);
                 }
                 let kind = match change.tag() {
